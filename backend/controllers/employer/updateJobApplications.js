@@ -2,6 +2,9 @@ import database from "../../configs/database.js";
 import brevo from "../../configs/brevo.js";
 import "dotenv/config";
 
+// Stages where an employer can still reject the applicant.
+const REJECTABLE_STATUSES = ["submitted", "shortlisted", "interview"];
+
 async function applicationBelongsToCompany(applicationID, companyID) {
     const [[row]] = await database.query(`
         SELECT 1 AS ok
@@ -18,8 +21,14 @@ export async function updateStatus(req, res) {
     const { applicationID, nextStatus } = req.body;
     const { companyID } = req.user;
 
-    const ALLOWED_STATUSES = ["shortlisted", "interview", "hired"];
-    if (!ALLOWED_STATUSES.includes(nextStatus)) {
+    // Each status can only be reached from the stage right before it, so an
+    // application the applicant already accepted/declined can't be moved.
+    const PREVIOUS_STATUS = {
+        shortlisted: "submitted",
+        interview: "shortlisted",
+        hired: "interview"
+    };
+    if (!PREVIOUS_STATUS[nextStatus]) {
         return res.status(400).json({ message: "Invalid status" });
     }
 
@@ -42,13 +51,18 @@ export async function updateStatus(req, res) {
             [applicationID]
         );
 
-        await database.query(`
+        const [updateResult] = await database.query(`
             UPDATE applications
             SET status = ?
             WHERE applicationID = ?
+                AND status = ?
             `,
-            [nextStatus, applicationID]
+            [nextStatus, applicationID, PREVIOUS_STATUS[nextStatus]]
         );
+
+        if (updateResult.affectedRows === 0) {
+            return res.status(409).json({ message: "This application can no longer be moved to that stage" });
+        }
 
         res.status(200).json({ message: `Application status updated to ${nextStatus}` });
 
@@ -142,13 +156,18 @@ export async function rejectApplicant(req, res) {
             [applicationID]
         );
 
-        await database.query(`
+        const [updateResult] = await database.query(`
             UPDATE applications
             SET status = 'not selected'
             WHERE applicationID = ?
+                AND status IN (?)
             `,
-            [applicationID]
+            [applicationID, REJECTABLE_STATUSES]
         );
+
+        if (updateResult.affectedRows === 0) {
+            return res.status(409).json({ message: "This application can no longer be rejected" });
+        }
 
         res.status(200).json({ message: "Job application rejected successfully" });
 
@@ -181,6 +200,10 @@ export async function rejectApplicant(req, res) {
 export async function rejectAllApplicants(req, res) {
     const { jobID, currentStatus } = req.body;
     const { companyID } = req.user;
+
+    if (!REJECTABLE_STATUSES.includes(currentStatus)) {
+        return res.status(400).json({ message: "Invalid status" });
+    }
 
     try {
         const [applicants] = await database.query(`

@@ -71,6 +71,11 @@ import updateCompanyImages from "../controllers/employer/updateCompany.js";
 import { sendEmployerInvitationEmail } from "../controllers/employer/inviteEmployer.js";
 import { fetchApplicants } from "../controllers/employer/viewingApplicants.js";
 import { viewResume } from "../controllers/employer/resumeViewer.js";
+import {
+    getOfferNotifications,
+    markOfferNotificationRead,
+    markAllOfferNotificationsRead
+} from "../controllers/employer/offerNotifications.js";
 
 
 const router = express.Router();
@@ -109,6 +114,7 @@ router.get("/getAppliedJob", verifyToken, isEmployer, getJobInfo);
 router.get("/viewResume/:resumeID", verifyToken, isEmployer, viewResume)
 router.get("/viewJob/:jobID", verifyToken, isEmployer, viewJob)
 router.get("/getEmployerInfo", verifyToken, isAdmin, getEmployerInfo)
+router.get("/notifications/offerResponses", verifyToken, isEmployer, getOfferNotifications)
 
 router.patch("/editCompany", verifyToken, isAdmin, handleMulterUpload, updateCompanyImages);
 router.patch("/job/close/:jobID", verifyToken, isEmployer, closeJob)
@@ -120,6 +126,8 @@ router.patch("/rejectApplicant", verifyToken, isEmployer, rejectApplicant)
 router.patch("/applications/rejectAll", verifyToken, isEmployer, rejectAllApplicants)
 router.patch("/editPermission", verifyToken, isAdmin, changePermission)
 router.patch("/changeEmail/verify", verifyToken, isEmployer, verifyEmailUpdateCode)
+router.patch("/notifications/offerResponses/readAll", verifyToken, isEmployer, markAllOfferNotificationsRead)
+router.patch("/notifications/offerResponses/:notificationID/read", verifyToken, isEmployer, markOfferNotificationRead)
 
 
 router.put("/updateJob/:jobID", verifyToken, isEmployer, updateJobInfo)

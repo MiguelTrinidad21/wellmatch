@@ -4,6 +4,8 @@ import ApplicantSideBar from "../../components/navBars/ApplicantSideBar";
 import PrimaryButton from "../../components/buttons/PrimaryButton";
 import DeleteItemBox from "../../components/popUps/DeleteItemBox"
 import ConfirmationBox from "../../components/popUps/ConfirmationBox"
+import ConfirmationDialog from "../../components/popUps/ConfirmationDialog"
+import OfferStatusBadge from "../../components/others/OfferStatusBadge";
 import { userStore } from "../../zustand/userState";
 import { jobInfoStore, sideBarStore } from "../../zustand/stateHandlers";
 import { useState, useEffect } from "react";
@@ -18,6 +20,7 @@ import { GrLocation } from "react-icons/gr";
 import { FiBriefcase } from "react-icons/fi";
 import { FiCalendar } from "react-icons/fi";
 import { PiTarget } from "react-icons/pi";
+import { IoMdCheckmark, IoMdClose } from "react-icons/io";
 import ReactPaginateModule from "react-paginate";
 import useIsDesktop from "../../hooks/useIsDesktop";
 import JobInfoSide from "../../components/popUps/JobInfoSide";
@@ -47,6 +50,10 @@ export default function JobApplications() {
     const [appToWithdraw, setAppToWithdraw] = useState(null);
     const [updated, setUpdated] = useState(false);
     const [openConfirm, setOpenConfirm] = useState(false);
+
+    // Job offer accept / decline
+    const [offerAction, setOfferAction] = useState(null); // { type: "accept" | "decline", applicationID, jobTitle, companyName }
+    const [offerResultMessage, setOfferResultMessage] = useState("");
 
     const [currentPage, setCurrentPage] = useState(1);
     const [totalPages, setTotalPages] = useState(0);
@@ -110,6 +117,33 @@ export default function JobApplications() {
         } finally {
             setIsLoading(false);
         }
+    }
+
+    async function respondToOffer() {
+        if (!offerAction) return;
+
+        try {
+            setIsLoading(true);
+
+            const res = await api.patch(`/applicant/applications/${offerAction.applicationID}/respondOffer`, {
+                response: offerAction.type
+            });
+
+            setOfferResultMessage(res?.data?.message || "Your response has been sent to the employer.");
+            setUpdated(!updated);
+
+        } catch (error) {
+            console.log(error);
+            setOfferResultMessage(error?.response?.data?.message || "Something went wrong. Please try again.");
+            setUpdated(!updated);
+        } finally {
+            setOfferAction(null);
+            setIsLoading(false);
+        }
+    }
+
+    function formatRespondedDate(date) {
+        return date ? new Date(date).toLocaleDateString('en-US', dateFormat) : "";
     }
 
     function displayJobInfo(
@@ -183,6 +217,38 @@ export default function JobApplications() {
                     <ConfirmationBox 
                         text="Application withdrawn successfully."
                         onClick={() => setOpenConfirm(false)}
+                    />
+                }
+
+                {
+                    offerAction?.type === "accept" &&
+                    <ConfirmationDialog
+                        heading="Accept this job offer?"
+                        bodyText={`${offerAction.companyName} will be notified that you accepted their offer for ${offerAction.jobTitle}. You can't change your answer after this.`}
+                        buttonText="Accept"
+                        toggleFunction={() => setOfferAction(null)}
+                        confirmFunction={respondToOffer}
+                        isLoading={isLoading}
+                    />
+                }
+
+                {
+                    offerAction?.type === "decline" &&
+                    <DeleteItemBox
+                        heading="Decline this job offer?"
+                        bodyText={`${offerAction.companyName} will be notified that you declined their offer for ${offerAction.jobTitle}. You can't change your answer after this.`}
+                        buttonText="Decline"
+                        toggleFunction={() => setOfferAction(null)}
+                        deleteFunction={respondToOffer}
+                        isLoading={isLoading}
+                    />
+                }
+
+                {
+                    offerResultMessage &&
+                    <ConfirmationBox
+                        text={offerResultMessage}
+                        onClick={() => setOfferResultMessage("")}
                     />
                 }
 
@@ -273,7 +339,7 @@ export default function JobApplications() {
                             status === "hired" &&
                             <>
                                 <h1 className="text-[22px] font-bold mb-3">Job Offers</h1>
-                                <p className="font-medium text-gray-700 text-sm md:text-[1rem]">View job offers you've received from employers and stay updated on your latest opportunities.</p>
+                                <p className="font-medium text-gray-700 text-sm md:text-[1rem]">Review the job offers you've received from employers, then accept or decline each one.</p>
                             </>
                         }
                         {
@@ -293,12 +359,19 @@ export default function JobApplications() {
                                 <p className="text-sm xl:text-[16px] font-medium text-center">There are no current job applications in this section</p>                                
                             </section>
                         :
-                            <section className="w-full flex flex-col gap-3 mt-10">
-                                <p className="text-sm text-gray-500 font-medium md:text-[16px]">{`${totalApplications} job ${totalApplications > 1 ? "applications" : "application"}`}</p>
+                            <section className={`w-full gap-3 mt-10 ${status === "hired" ? "grid md:grid-cols-2 lg:flex lg:flex-col" : "flex flex-col"}`}>
+                                <p className="text-sm text-gray-500 font-medium md:text-[16px] md:col-span-2">{`${totalApplications} job ${totalApplications > 1 ? "applications" : "application"}`}</p>
 
                                 {
                                     jobs?.map((item) => (
-                                        <div key={item.applicationID} className="p-6 w-full rounded-2xl shadow-md bg-white md:hidden">
+                                        <div key={item.applicationID} className={`p-6 w-full rounded-2xl shadow-md bg-white ${status === "hired" ? "flex flex-col lg:hidden" : "md:hidden"}`}>
+                                            {
+                                                status === "hired" &&
+                                                <div className="flex justify-end mb-4">
+                                                    <OfferStatusBadge status={item.applicationStatus} pendingLabel="Awaiting your response" />
+                                                </div>
+                                            }
+
                                             <div className="min-w-0 mb-7">
                                                 <h2 className="font-bold mb-1 text-[16px] wrap-break-word">{item.jobTitle}</h2>
                                                 <p className="text-gray-600 text-sm wrap-break-word">{item.companyName}</p>
@@ -309,7 +382,11 @@ export default function JobApplications() {
                                                 <>
                                                         <p className="text-gray-500 mb-2 text-sm flex items-center gap-2"><GrLocation size={18} />{item.location}</p>
                                                         <p className="text-gray-500 mb-2 text-sm flex items-center gap-2"><FiBriefcase size={18} />{item.workType}</p>
-                                                        
+                                                        {
+                                                            item.offerRespondedAt &&
+                                                            <p className="text-gray-500 mb-2 text-sm flex items-center gap-2"><FiCalendar size={18} />{`Responded on ${formatRespondedDate(item.offerRespondedAt)}`}</p>
+                                                        }
+                                                        <div className="mb-8" />
                                                     </>
                                                 :
                                                     <>
@@ -320,8 +397,29 @@ export default function JobApplications() {
                                                     </>
                                             }                                            
 
+                                            <div className={status === "hired" ? "mt-auto" : ""}>
+                                            {
+                                                (status === "hired" && item.applicationStatus === "hired") &&
+                                                <div className="grid grid-cols-2 gap-3 mb-3">
+                                                    <PrimaryButton
+                                                        onClick={() => setOfferAction({ type: "decline", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
+                                                        className="text-sm bg-white border border-red-500 text-red-600! flex items-center justify-center gap-1"
+                                                    >
+                                                        <IoMdClose size={18} />
+                                                        Decline
+                                                    </PrimaryButton>
+                                                    <PrimaryButton
+                                                        onClick={() => setOfferAction({ type: "accept", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
+                                                        className="text-sm flex items-center justify-center gap-1"
+                                                    >
+                                                        <IoMdCheckmark size={18} />
+                                                        Accept
+                                                    </PrimaryButton>
+                                                </div>
+                                            }
+
                                             <div className={`flex ${activeStatus.includes(status) ? "justify-start" : "justify-end"} items-center gap-3`}>
-                                                <PrimaryButton to={`/applicant/viewJob/${item.jobID}/${item.resumeID}/skillGapReport`} className="text-sm">See AI Report</PrimaryButton>
+                                                <PrimaryButton to={`/applicant/viewJob/${item.jobID}/${item.resumeID}/skillGapReport`} className={`text-sm ${status === "hired" ? "w-full bg-white border border-[#10B981] text-[#10B981]!" : ""}`}>See AI Report</PrimaryButton>
                                                 {
                                                     activeStatus.includes(status) &&
                                                     <PrimaryButton onClick={() => {
@@ -333,16 +431,18 @@ export default function JobApplications() {
                                                 }
                                                 
                                             </div>
+                                            </div>
                                         </div>
                                     ))
                                 }
 
-                                <div className="overflow-x-auto hidden md:block rounded-2xl shadow-lg border border-gray-200">
+                                <div className={`overflow-x-auto hidden rounded-2xl shadow-lg border border-gray-200 ${status === "hired" ? "lg:block" : "md:block"}`}>
                                     <table className="min-w-max w-full border-collapse bg-white">
                                         <thead>
                                             <tr className="bg-gray-300/60">
                                                 <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Job</th>
                                                 <th className="px-6 py-4 text-center font-bold text-black w-35 max-w-48">Company</th>
+                                                {status === "hired" && <th className="whitespace-nowrap px-6 py-4 text-center font-bold text-black">Job Offer</th>}
                                                 <th className="whitespace-nowrap px-6 py-4 text-center font-bold text-black">Submitted on</th>                                                
                                                 {
                                                     status === "hired" ? 
@@ -372,6 +472,35 @@ export default function JobApplications() {
                                                     <tr key={item.applicationID} className="border-t-2 border-gray-200 text-sm">
                                                         <td className="px-6 py-5 text-center w-48 max-w-48 wrap-break-word font-semibold">{item.jobTitle}</td>
                                                         <td className="px-6 py-5 text-center w-40 max-w-35 wrap-break-word">{item.companyName}</td>
+                                                        {
+                                                            status === "hired" &&
+                                                            <td className="whitespace-nowrap px-6 py-5 text-center">
+                                                                {
+                                                                    item.applicationStatus === "hired" ?
+                                                                        <div className="flex items-center justify-center gap-2">
+                                                                            <PrimaryButton
+                                                                                onClick={() => setOfferAction({ type: "accept", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
+                                                                                className="rounded-md text-sm flex items-center gap-1"
+                                                                            >
+                                                                                <IoMdCheckmark size={18} />
+                                                                                Accept
+                                                                            </PrimaryButton>
+                                                                            <PrimaryButton
+                                                                                onClick={() => setOfferAction({ type: "decline", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
+                                                                                className="rounded-md text-sm bg-red-600 flex items-center gap-1"
+                                                                            >
+                                                                                <IoMdClose size={18} />
+                                                                                Decline
+                                                                            </PrimaryButton>
+                                                                        </div>
+                                                                    :
+                                                                        <div className="flex flex-col items-center gap-1">
+                                                                            <OfferStatusBadge status={item.applicationStatus} />
+                                                                            {item.offerRespondedAt && <span className="text-xs text-gray-500">{formatRespondedDate(item.offerRespondedAt)}</span>}
+                                                                        </div>
+                                                                }
+                                                            </td>
+                                                        }
                                                         <td className="whitespace-nowrap px-6 py-5 text-center">{new Date(item.applicationDate).toLocaleDateString('en-US', dateFormat)}</td>
                                                         {
                                                             status === "hired" ?

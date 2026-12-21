@@ -1,0 +1,1203 @@
+From 284507caae9327f16e2f938cb4424c1aeb6e48ac Mon Sep 17 00:00:00 2001
+From: WellMatch Dev <dev@wellmatch.local>
+Date: Mon, 21 Dec 2026 22:02:46 +0800
+Subject: [PATCH] feature: Let applicants accept or decline job offers and
+ notify employers
+
+- Applicant: Accept/Decline on the Job Offers tab (phone, tablet, desktop)
+- New application statuses 'offer accepted' / 'offer declined' + offerRespondedAt
+- New employerNotifications table; every active company member is notified
+- Employer: Offer Responses panel on the Applicants page, response badges in Offers Sent
+- Guards: offers can be answered once; answered offers can't be withdrawn, rejected or moved
+- Migration: backend/database/migrations/2026-12-21_job_offer_responses.sql
+---
+ .../applicant/jobApplicationControllers.js    | 105 +++++++-
+ .../employer/offerNotifications.js            |  93 +++++++
+ .../employer/updateJobApplications.js         |  35 ++-
+ .../controllers/employer/viewingApplicants.js |   5 +-
+ .../2026-12-21_job_offer_responses.sql        |  67 +++++
+ backend/routes/applicantRoutes.js             |   4 +-
+ backend/routes/employerRoutes.js              |   8 +
+ .../components/others/OfferStatusBadge.jsx    |  33 +++
+ .../popUps/OfferResponseNotifications.jsx     | 230 ++++++++++++++++++
+ .../src/pages/applicant/JobApplications.jsx   | 143 ++++++++++-
+ .../src/pages/employer/ViewApplicants.jsx     |  63 ++++-
+ 11 files changed, 752 insertions(+), 34 deletions(-)
+ create mode 100644 backend/controllers/employer/offerNotifications.js
+ create mode 100644 backend/database/migrations/2026-12-21_job_offer_responses.sql
+ create mode 100644 frontend/src/components/others/OfferStatusBadge.jsx
+ create mode 100644 frontend/src/components/popUps/OfferResponseNotifications.jsx
+
+diff --git a/backend/controllers/applicant/jobApplicationControllers.js b/backend/controllers/applicant/jobApplicationControllers.js
+index 070ee03..c8af4cc 100644
+--- a/backend/controllers/applicant/jobApplicationControllers.js
++++ b/backend/controllers/applicant/jobApplicationControllers.js
+@@ -3,6 +3,8 @@ import brevo from "../../configs/brevo.js";
+ import "dotenv/config";
+ import formatDate from "../../utils/formatDate.js";
+ 
++const OFFER_STATUSES = ["hired", "offer accepted", "offer declined"];
++
+ export async function submitApplication(req, res) {
+     const { id } = req.user;
+     const { resumeID, yearsExp, jobTitle, companyName } = req.body
+@@ -12,7 +14,8 @@ export async function submitApplication(req, res) {
+         "submitted",
+         "shortlisted",
+         "interview",
+-        "hired"
++        "hired",            // job offer sent, waiting for the applicant's answer
++        "offer accepted"
+     ];
+ 
+     try {
+@@ -123,12 +126,16 @@ export async function fetchApplications(req, res) {
+     try {
+         // 1. Get total count matching the filters (no JOIN needed here since
+         // status/applicantID live on `applications` itself)
++        // The "Job Offers" tab (status = hired) also lists offers the applicant
++        // already accepted or declined.
++        const statusFilter = status === "hired" ? OFFER_STATUSES : [status];
++
+         const [countRows] = await database.query(`
+             SELECT COUNT(*) AS total
+             FROM applications a
+             WHERE a.applicantID = ?
+-            AND a.status = ?
+-        `, [id, status]);
++            AND a.status IN (?)
++        `, [id, statusFilter]);
+ 
+         const totalApplications = countRows[0].total;
+         const totalPages = Math.ceil(totalApplications / pageLimit);
+@@ -149,6 +156,7 @@ export async function fetchApplications(req, res) {
+         const [rows] = await database.query(`
+             SELECT
+                 a.*,
++                a.status AS applicationStatus,
+                 r.concatResumeSkills,
+                 j.jobTitle,
+                 j.jobOverview,
+@@ -179,10 +187,12 @@ export async function fetchApplications(req, res) {
+                 ON s.resumeID = a.resumeID
+                 AND s.jobID = a.jobID
+             WHERE a.applicantID = ?
+-            AND a.status = ?
+-            ORDER BY a.applicationDate DESC
++            AND a.status IN (?)
++            ORDER BY
++                (a.status = 'hired') DESC,
++                a.applicationDate DESC
+             LIMIT ? OFFSET ?
+-        `, [id, status, pageLimit, offset]);
++        `, [id, statusFilter, pageLimit, offset]);
+ 
+         return res.status(200).json({
+             applications: rows,
+@@ -210,10 +220,11 @@ export async function withdrawApplication(req, res) {
+             SET status = 'withdraw'
+             WHERE applicationID = ?
+                 AND applicantID = ?
++                AND status IN ('submitted', 'shortlisted', 'interview')
+         `, [applicationID, id]);
+ 
+         if (result.affectedRows === 0) {
+-            return res.status(404).json({ message: "Application not found" });
++            return res.status(404).json({ message: "Application not found or can no longer be withdrawn" });
+         }
+ 
+         const [[application]] = await database.query(`
+@@ -267,3 +278,83 @@ export async function withdrawApplication(req, res) {
+         });
+     }
+ }
++
++
++// Applicant accepts or declines a job offer (application status = 'hired').
++// Every active member of the hiring company gets an in-system notification.
++export async function respondToJobOffer(req, res) {
++    const { id } = req.user;
++    const { applicationID } = req.params;
++    const { response } = req.body;
++
++    const RESPONSES = {
++        accept: "offer accepted",
++        decline: "offer declined"
++    };
++
++    const newStatus = RESPONSES[response];
++    if (!newStatus) {
++        return res.status(400).json({ message: "Response must be either 'accept' or 'decline'." });
++    }
++
++    let connection;
++    try {
++        connection = await database.getConnection();
++        await connection.beginTransaction();
++
++        // Lock the row so a double click can't answer the offer twice.
++        const [[application]] = await connection.query(`
++            SELECT a.applicationID, a.status, j.companyID
++            FROM applications a
++            INNER JOIN jobs j
++                ON a.jobID = j.jobID
++            WHERE a.applicationID = ?
++                AND a.applicantID = ?
++            FOR UPDATE
++        `, [applicationID, id]);
++
++        if (!application) {
++            await connection.rollback();
++            return res.status(404).json({ message: "Job offer not found." });
++        }
++
++        if (application.status !== "hired") {
++            await connection.rollback();
++            return res.status(409).json({
++                message: (application.status === "offer accepted" || application.status === "offer declined")
++                    ? "You have already responded to this job offer."
++                    : "This application has no pending job offer."
++            });
++        }
++
++        await connection.query(`
++            UPDATE applications
++            SET status = ?, offerRespondedAt = NOW()
++            WHERE applicationID = ?
++        `, [newStatus, applicationID]);
++
++        await connection.query(`
++            INSERT INTO employerNotifications (compMemID, applicationID, type)
++            SELECT cm.compMemID, ?, ?
++            FROM companyMembers cm
++            WHERE cm.companyID = ?
++                AND cm.status = 'active'
++        `, [applicationID, newStatus, application.companyID]);
++
++        await connection.commit();
++
++        return res.status(200).json({
++            message: response === "accept"
++                ? "You accepted the job offer. The employer has been notified."
++                : "You declined the job offer. The employer has been notified.",
++            status: newStatus
++        });
++
++    } catch (error) {
++        if (connection) await connection.rollback();
++        console.error(error);
++        return res.status(500).json({ message: "Responding to the job offer failed." });
++    } finally {
++        if (connection) connection.release();
++    }
++}
+diff --git a/backend/controllers/employer/offerNotifications.js b/backend/controllers/employer/offerNotifications.js
+new file mode 100644
+index 0000000..f0052cb
+--- /dev/null
++++ b/backend/controllers/employer/offerNotifications.js
+@@ -0,0 +1,93 @@
++import database from "../../configs/database.js";
++
++// In-system notifications telling employers when an applicant accepted or
++// declined a job offer. Each company member has their own rows, so read
++// status is per employer.
++
++export async function getOfferNotifications(req, res) {
++    const { compMemID } = req.user;
++    const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 50);
++
++    try {
++        const [notifications] = await database.query(`
++            SELECT
++                n.notificationID,
++                n.type,
++                n.isRead,
++                n.createdAt,
++                a.applicationID,
++                a.applicantID,
++                a.jobID,
++                a.resumeID,
++                ap.firstName,
++                ap.lastName,
++                j.jobTitle
++            FROM employerNotifications n
++            INNER JOIN applications a
++                ON n.applicationID = a.applicationID
++            INNER JOIN applicants ap
++                ON a.applicantID = ap.applicantID
++            INNER JOIN jobs j
++                ON a.jobID = j.jobID
++            WHERE n.compMemID = ?
++            ORDER BY n.createdAt DESC, n.notificationID DESC
++            LIMIT ?
++        `, [compMemID, limit]);
++
++        const [[{ unreadCount }]] = await database.query(`
++            SELECT COUNT(*) AS unreadCount
++            FROM employerNotifications
++            WHERE compMemID = ?
++                AND isRead = 0
++        `, [compMemID]);
++
++        return res.status(200).json({ notifications, unreadCount });
++
++    } catch (error) {
++        console.error(error);
++        return res.status(500).json({ message: "Fetching notifications failed" });
++    }
++}
++
++export async function markOfferNotificationRead(req, res) {
++    const { compMemID } = req.user;
++    const { notificationID } = req.params;
++
++    try {
++        const [result] = await database.query(`
++            UPDATE employerNotifications
++            SET isRead = 1, readAt = COALESCE(readAt, NOW())
++            WHERE notificationID = ?
++                AND compMemID = ?
++        `, [notificationID, compMemID]);
++
++        if (result.affectedRows === 0) {
++            return res.status(404).json({ message: "Notification not found" });
++        }
++
++        return res.status(200).json({ message: "Notification marked as read" });
++
++    } catch (error) {
++        console.error(error);
++        return res.status(500).json({ message: "Updating notification failed" });
++    }
++}
++
++export async function markAllOfferNotificationsRead(req, res) {
++    const { compMemID } = req.user;
++
++    try {
++        await database.query(`
++            UPDATE employerNotifications
++            SET isRead = 1, readAt = NOW()
++            WHERE compMemID = ?
++                AND isRead = 0
++        `, [compMemID]);
++
++        return res.status(200).json({ message: "All notifications marked as read" });
++
++    } catch (error) {
++        console.error(error);
++        return res.status(500).json({ message: "Updating notifications failed" });
++    }
++}
+diff --git a/backend/controllers/employer/updateJobApplications.js b/backend/controllers/employer/updateJobApplications.js
+index c90c182..8117f6b 100644
+--- a/backend/controllers/employer/updateJobApplications.js
++++ b/backend/controllers/employer/updateJobApplications.js
+@@ -2,6 +2,9 @@ import database from "../../configs/database.js";
+ import brevo from "../../configs/brevo.js";
+ import "dotenv/config";
+ 
++// Stages where an employer can still reject the applicant.
++const REJECTABLE_STATUSES = ["submitted", "shortlisted", "interview"];
++
+ async function applicationBelongsToCompany(applicationID, companyID) {
+     const [[row]] = await database.query(`
+         SELECT 1 AS ok
+@@ -18,8 +21,14 @@ export async function updateStatus(req, res) {
+     const { applicationID, nextStatus } = req.body;
+     const { companyID } = req.user;
+ 
+-    const ALLOWED_STATUSES = ["shortlisted", "interview", "hired"];
+-    if (!ALLOWED_STATUSES.includes(nextStatus)) {
++    // Each status can only be reached from the stage right before it, so an
++    // application the applicant already accepted/declined can't be moved.
++    const PREVIOUS_STATUS = {
++        shortlisted: "submitted",
++        interview: "shortlisted",
++        hired: "interview"
++    };
++    if (!PREVIOUS_STATUS[nextStatus]) {
+         return res.status(400).json({ message: "Invalid status" });
+     }
+ 
+@@ -42,14 +51,19 @@ export async function updateStatus(req, res) {
+             [applicationID]
+         );
+ 
+-        await database.query(`
++        const [updateResult] = await database.query(`
+             UPDATE applications
+             SET status = ?
+             WHERE applicationID = ?
++                AND status = ?
+             `,
+-            [nextStatus, applicationID]
++            [nextStatus, applicationID, PREVIOUS_STATUS[nextStatus]]
+         );
+ 
++        if (updateResult.affectedRows === 0) {
++            return res.status(409).json({ message: "This application can no longer be moved to that stage" });
++        }
++
+         res.status(200).json({ message: `Application status updated to ${nextStatus}` });
+ 
+         if (nextStatus === "shortlisted") {
+@@ -142,14 +156,19 @@ export async function rejectApplicant(req, res) {
+             [applicationID]
+         );
+ 
+-        await database.query(`
++        const [updateResult] = await database.query(`
+             UPDATE applications
+             SET status = 'not selected'
+             WHERE applicationID = ?
++                AND status IN (?)
+             `,
+-            [applicationID]
++            [applicationID, REJECTABLE_STATUSES]
+         );
+ 
++        if (updateResult.affectedRows === 0) {
++            return res.status(409).json({ message: "This application can no longer be rejected" });
++        }
++
+         res.status(200).json({ message: "Job application rejected successfully" });
+ 
+         await brevo.transactionalEmails.sendTransacEmail({
+@@ -182,6 +201,10 @@ export async function rejectAllApplicants(req, res) {
+     const { jobID, currentStatus } = req.body;
+     const { companyID } = req.user;
+ 
++    if (!REJECTABLE_STATUSES.includes(currentStatus)) {
++        return res.status(400).json({ message: "Invalid status" });
++    }
++
+     try {
+         const [applicants] = await database.query(`
+             SELECT ap.applicationID, a.firstName, a.email, j.jobTitle, c.companyName
+diff --git a/backend/controllers/employer/viewingApplicants.js b/backend/controllers/employer/viewingApplicants.js
+index c01bc9a..927d2e2 100644
+--- a/backend/controllers/employer/viewingApplicants.js
++++ b/backend/controllers/employer/viewingApplicants.js
+@@ -103,12 +103,13 @@ export async function fetchApplicants(req, res) {
+             INNER JOIN resumes r
+                 ON a.resumeID = r.resumeID            
+             WHERE a.jobID = ?
+-                AND a.status = ?
++                AND a.status IN (?)
+             ORDER BY
+                 s.overallScore DESC,
+                 (a.yearsExp >= ?) DESC
+             `,
+-            [jobID, status, yearsRequired]
++            // "Offers Sent" (hired) also lists offers the applicant already answered
++            [jobID, status === "hired" ? ["hired", "offer accepted", "offer declined"] : [status], yearsRequired]
+         );
+     }
+ 
+diff --git a/backend/database/migrations/2026-12-21_job_offer_responses.sql b/backend/database/migrations/2026-12-21_job_offer_responses.sql
+new file mode 100644
+index 0000000..217040a
+--- /dev/null
++++ b/backend/database/migrations/2026-12-21_job_offer_responses.sql
+@@ -0,0 +1,67 @@
++-- =====================================================================
++-- WellMatch: Job offer responses (accept / decline) + employer notifications
++-- Run this ONCE on each database (local + Railway) before deploying the
++-- feature/job-offer-responses branch.
++-- =====================================================================
++
++-- ---------------------------------------------------------------------
++-- 1) Add the two new application statuses.
++--
++--    IMPORTANT: MODIFY replaces the whole column definition. Before
++--    running it, check your current definition with:
++--
++--        SHOW COLUMNS FROM applications LIKE 'status';
++--
++--    and make sure every value listed there is also in the ENUM below,
++--    and that NULL / DEFAULT match what the column has now. The values
++--    below are the ones the code uses today.
++-- ---------------------------------------------------------------------
++ALTER TABLE applications
++    MODIFY COLUMN status ENUM(
++        'submitted',
++        'shortlisted',
++        'interview',
++        'hired',            -- job offer sent, waiting for the applicant
++        'not selected',
++        'withdraw',
++        'offer accepted',   -- NEW: applicant accepted the job offer
++        'offer declined'    -- NEW: applicant declined the job offer
++    ) NOT NULL DEFAULT 'submitted';
++
++-- When the applicant answered the offer (NULL while the offer is pending).
++ALTER TABLE applications
++    ADD COLUMN offerRespondedAt DATETIME NULL DEFAULT NULL AFTER applicationDate;
++
++
++-- ---------------------------------------------------------------------
++-- 2) In-system notifications for employers.
++--
++--    One row per recipient (each active member of the hiring company), so
++--    every employer has their own read/unread state.
++--
++--    The FK column types must match the referenced primary keys exactly.
++--    If your PKs are INT UNSIGNED (or BIGINT), change compMemID and
++--    applicationID below to the same type. Check with:
++--        SHOW CREATE TABLE companyMembers;
++--        SHOW CREATE TABLE applications;
++-- ---------------------------------------------------------------------
++CREATE TABLE IF NOT EXISTS employerNotifications (
++    notificationID  INT          NOT NULL AUTO_INCREMENT,
++    compMemID       INT          NOT NULL,   -- recipient (companyMembers)
++    applicationID   INT          NOT NULL,   -- the application that changed
++    type            ENUM('offer accepted', 'offer declined') NOT NULL,
++    isRead          TINYINT(1)   NOT NULL DEFAULT 0,
++    createdAt       DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
++    readAt          DATETIME     NULL DEFAULT NULL,
++
++    PRIMARY KEY (notificationID),
++    KEY idx_empNotif_recipient (compMemID, isRead, createdAt),
++    KEY idx_empNotif_application (applicationID),
++
++    CONSTRAINT fk_empNotif_compMem
++        FOREIGN KEY (compMemID) REFERENCES companyMembers (compMemID)
++        ON DELETE CASCADE,
++    CONSTRAINT fk_empNotif_application
++        FOREIGN KEY (applicationID) REFERENCES applications (applicationID)
++        ON DELETE CASCADE
++);
+diff --git a/backend/routes/applicantRoutes.js b/backend/routes/applicantRoutes.js
+index a792378..3255026 100644
+--- a/backend/routes/applicantRoutes.js
++++ b/backend/routes/applicantRoutes.js
+@@ -66,7 +66,8 @@ import {
+ import { 
+     submitApplication, 
+     fetchApplications,
+-    withdrawApplication
++    withdrawApplication,
++    respondToJobOffer
+ } from "../controllers/applicant/jobApplicationControllers.js";
+ 
+ import { forgotPassword, verifyPasswordCode, resetPassword } from "../controllers/publicControllers/applicantForgotPassword.js";
+@@ -115,6 +116,7 @@ router.patch("/resume/makeDefault", verifyToken, isApplicant, makeResumeDefault)
+ router.patch("/changeEmail", verifyToken, isApplicant, changeEmail)
+ router.patch("/changeEmail/verify", verifyToken, isApplicant, verifyEmailUpdateCode)
+ router.patch("/changePassword", verifyToken, isApplicant, changePassword)
++router.patch("/applications/:applicationID/respondOffer", verifyToken, isApplicant, generalLimiter, respondToJobOffer)
+ 
+ 
+ router.delete("/delete/workExp", verifyToken, isApplicant, deleteWorkExp)
+diff --git a/backend/routes/employerRoutes.js b/backend/routes/employerRoutes.js
+index 12883ae..b6edabc 100644
+--- a/backend/routes/employerRoutes.js
++++ b/backend/routes/employerRoutes.js
+@@ -71,6 +71,11 @@ import updateCompanyImages from "../controllers/employer/updateCompany.js";
+ import { sendEmployerInvitationEmail } from "../controllers/employer/inviteEmployer.js";
+ import { fetchApplicants } from "../controllers/employer/viewingApplicants.js";
+ import { viewResume } from "../controllers/employer/resumeViewer.js";
++import {
++    getOfferNotifications,
++    markOfferNotificationRead,
++    markAllOfferNotificationsRead
++} from "../controllers/employer/offerNotifications.js";
+ 
+ 
+ const router = express.Router();
+@@ -109,6 +114,7 @@ router.get("/getAppliedJob", verifyToken, isEmployer, getJobInfo);
+ router.get("/viewResume/:resumeID", verifyToken, isEmployer, viewResume)
+ router.get("/viewJob/:jobID", verifyToken, isEmployer, viewJob)
+ router.get("/getEmployerInfo", verifyToken, isAdmin, getEmployerInfo)
++router.get("/notifications/offerResponses", verifyToken, isEmployer, getOfferNotifications)
+ 
+ router.patch("/editCompany", verifyToken, isAdmin, handleMulterUpload, updateCompanyImages);
+ router.patch("/job/close/:jobID", verifyToken, isEmployer, closeJob)
+@@ -120,6 +126,8 @@ router.patch("/rejectApplicant", verifyToken, isEmployer, rejectApplicant)
+ router.patch("/applications/rejectAll", verifyToken, isEmployer, rejectAllApplicants)
+ router.patch("/editPermission", verifyToken, isAdmin, changePermission)
+ router.patch("/changeEmail/verify", verifyToken, isEmployer, verifyEmailUpdateCode)
++router.patch("/notifications/offerResponses/readAll", verifyToken, isEmployer, markAllOfferNotificationsRead)
++router.patch("/notifications/offerResponses/:notificationID/read", verifyToken, isEmployer, markOfferNotificationRead)
+ 
+ 
+ router.put("/updateJob/:jobID", verifyToken, isEmployer, updateJobInfo)
+diff --git a/frontend/src/components/others/OfferStatusBadge.jsx b/frontend/src/components/others/OfferStatusBadge.jsx
+new file mode 100644
+index 0000000..1a1dd38
+--- /dev/null
++++ b/frontend/src/components/others/OfferStatusBadge.jsx
+@@ -0,0 +1,33 @@
++import { IoMdCheckmarkCircleOutline, IoMdCloseCircleOutline } from "react-icons/io";
++import { MdOutlineHourglassEmpty } from "react-icons/md";
++
++// Shows where a job offer stands: pending (status 'hired'), accepted or declined.
++export default function OfferStatusBadge({ status, pendingLabel = "Awaiting response", className = "" }) {
++    const styles = {
++        "hired": {
++            label: pendingLabel,
++            icon: <MdOutlineHourglassEmpty size={16} className="shrink-0" />,
++            color: "bg-amber-50 border-amber-300 text-amber-700"
++        },
++        "offer accepted": {
++            label: "Offer accepted",
++            icon: <IoMdCheckmarkCircleOutline size={16} className="shrink-0" />,
++            color: "bg-[#F0FDF4] border-green-400 text-green-700"
++        },
++        "offer declined": {
++            label: "Offer declined",
++            icon: <IoMdCloseCircleOutline size={16} className="shrink-0" />,
++            color: "bg-[#FFF1F2] border-red-400 text-red-600"
++        }
++    };
++
++    const style = styles[status];
++    if (!style) return null;
++
++    return (
++        <span className={`inline-flex items-center gap-1 w-fit whitespace-nowrap rounded-md border px-2 py-1 text-xs font-bold md:text-sm ${style.color} ${className}`}>
++            {style.icon}
++            {style.label}
++        </span>
++    );
++}
+diff --git a/frontend/src/components/popUps/OfferResponseNotifications.jsx b/frontend/src/components/popUps/OfferResponseNotifications.jsx
+new file mode 100644
+index 0000000..376b63a
+--- /dev/null
++++ b/frontend/src/components/popUps/OfferResponseNotifications.jsx
+@@ -0,0 +1,230 @@
++import { useCallback, useEffect, useState } from "react";
++import { useNavigate } from "react-router-dom";
++import { formatDistanceToNow } from "date-fns";
++import { IoNotificationsOutline, IoClose } from "react-icons/io5";
++import { IoMdCheckmarkCircle, IoMdCloseCircle } from "react-icons/io";
++import { BiLoaderAlt } from "react-icons/bi";
++import api from "../../apis/axios";
++import useLockBodyScroll from "../../hooks/useLockBodyScroll";
++import useIsDesktop from "../../hooks/useIsDesktop";
++
++const POLL_INTERVAL_MS = 30000;
++
++// Employer-side notifications for applicants who accepted or declined a job offer.
++// Phones: bottom sheet. Tablets and desktops: dropdown under the button.
++export default function OfferResponseNotifications() {
++    const navigate = useNavigate();
++    const isTabletUp = useIsDesktop(768); // Tailwind "md"
++
++    const [isOpen, setIsOpen] = useState(false);
++    const [notifications, setNotifications] = useState([]);
++    const [unreadCount, setUnreadCount] = useState(0);
++    const [isLoading, setIsLoading] = useState(true);
++    const [hasError, setHasError] = useState(false);
++
++    // Only lock the page behind the bottom sheet on small screens
++    useLockBodyScroll(isOpen && !isTabletUp);
++
++    const fetchNotifications = useCallback(() => {
++        return api.get("/employer/notifications/offerResponses", { params: { limit: 30 } })
++            .then((res) => {
++                setNotifications(res?.data?.notifications || []);
++                setUnreadCount(res?.data?.unreadCount || 0);
++                setHasError(false);
++            })
++            .catch((error) => {
++                console.log(error);
++                setHasError(true);
++            })
++            .finally(() => setIsLoading(false));
++    }, []);
++
++    // Initial load + light polling while the tab is visible
++    useEffect(() => {
++        fetchNotifications();
++
++        const intervalId = setInterval(() => {
++            if (document.visibilityState === "visible") fetchNotifications();
++        }, POLL_INTERVAL_MS);
++
++        function handleVisibility() {
++            if (document.visibilityState === "visible") fetchNotifications();
++        }
++        document.addEventListener("visibilitychange", handleVisibility);
++
++        return () => {
++            clearInterval(intervalId);
++            document.removeEventListener("visibilitychange", handleVisibility);
++        };
++    }, [fetchNotifications]);
++
++    // Close with Escape
++    useEffect(() => {
++        if (!isOpen) return;
++        function handleKey(event) {
++            if (event.key === "Escape") setIsOpen(false);
++        }
++        window.addEventListener("keydown", handleKey);
++        return () => window.removeEventListener("keydown", handleKey);
++    }, [isOpen]);
++
++    function togglePanel() {
++        if (!isOpen) fetchNotifications();
++        setIsOpen(!isOpen);
++    }
++
++    async function openNotification(notification) {
++        setIsOpen(false);
++
++        if (!notification.isRead) {
++            setNotifications((prev) =>
++                prev.map((item) => item.notificationID === notification.notificationID ? { ...item, isRead: 1 } : item)
++            );
++            setUnreadCount((count) => Math.max(count - 1, 0));
++
++            try {
++                await api.patch(`/employer/notifications/offerResponses/${notification.notificationID}/read`);
++            } catch (error) {
++                console.log(error);
++            }
++        }
++
++        navigate(`/employer/jobs/${notification.jobID}/applicants`, { state: { tab: "hired" } });
++    }
++
++    async function markAllAsRead() {
++        setNotifications((prev) => prev.map((item) => ({ ...item, isRead: 1 })));
++        setUnreadCount(0);
++
++        try {
++            await api.patch("/employer/notifications/offerResponses/readAll");
++        } catch (error) {
++            console.log(error);
++            fetchNotifications();
++        }
++    }
++
++    return (
++        <div className="relative">
++            <button
++                type="button"
++                onClick={togglePanel}
++                aria-haspopup="dialog"
++                aria-expanded={isOpen}
++                aria-label={`Offer responses${unreadCount > 0 ? `, ${unreadCount} unread` : ""}`}
++                className={`relative cursor-pointer flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-semibold shadow-sm transition-colors duration-200 active:scale-[0.98] md:text-[1rem]
++                    ${unreadCount > 0 ? "bg-[#10B981] border-transparent text-white" : "bg-white border-gray-300 text-gray-700 hover:bg-gray-50"}`}
++            >
++                <IoNotificationsOutline size={20} className="shrink-0" />
++                <span className="whitespace-nowrap">Offer Responses</span>
++                {
++                    unreadCount > 0 &&
++                    <span className="flex items-center justify-center min-w-6 h-6 px-1.5 rounded-full bg-white text-[#10B981] text-xs font-bold">
++                        {unreadCount > 99 ? "99+" : unreadCount}
++                    </span>
++                }
++            </button>
++
++            {
++                isOpen &&
++                <>
++                    {/* Backdrop: dimmed on phones, invisible click-catcher on larger screens */}
++                    <div
++                        className="fixed inset-0 z-30 bg-gray-800/50 md:bg-transparent"
++                        onClick={() => setIsOpen(false)}
++                    />
++
++                    <div
++                        role="dialog"
++                        aria-label="Offer responses"
++                        className="fixed inset-x-0 bottom-0 z-40 flex max-h-[80vh] flex-col rounded-t-2xl bg-white shadow-2xl
++                            md:absolute md:inset-x-auto md:bottom-auto md:right-0 md:top-full md:mt-2 md:w-104 md:max-h-[70vh] md:rounded-2xl md:border md:border-gray-200"
++                    >
++                        <div className="mx-auto mt-3 h-1.5 w-12 rounded-full bg-gray-300 md:hidden" />
++
++                        <div className="flex items-center justify-between gap-3 border-b border-gray-200 px-5 py-4">
++                            <div>
++                                <h2 className="font-bold text-lg">Offer Responses</h2>
++                                <p className="text-xs text-gray-500 md:text-sm">Applicants who answered your job offers</p>
++                            </div>
++                            <div className="flex items-center gap-2">
++                                {
++                                    unreadCount > 0 &&
++                                    <button
++                                        type="button"
++                                        onClick={markAllAsRead}
++                                        className="cursor-pointer whitespace-nowrap text-xs font-semibold text-[#10B981] hover:underline md:text-sm"
++                                    >
++                                        Mark all as read
++                                    </button>
++                                }
++                                <button
++                                    type="button"
++                                    onClick={() => setIsOpen(false)}
++                                    aria-label="Close"
++                                    className="cursor-pointer rounded-full p-1 text-gray-500 hover:bg-gray-100"
++                                >
++                                    <IoClose size={22} />
++                                </button>
++                            </div>
++                        </div>
++
++                        <div className="overflow-y-auto overscroll-contain pb-[env(safe-area-inset-bottom)]">
++                            {
++                                isLoading ?
++                                    <div className="flex justify-center py-10 text-gray-500">
++                                        <BiLoaderAlt className="animate-spin" size={28} />
++                                    </div>
++                                : hasError && notifications.length === 0 ?
++                                    <p className="px-5 py-10 text-center text-sm text-gray-500">Couldn't load notifications. Please try again.</p>
++                                : notifications.length === 0 ?
++                                    <div className="flex flex-col items-center gap-2 px-5 py-10 text-center text-gray-500">
++                                        <IoNotificationsOutline size={36} />
++                                        <p className="text-sm">No responses yet. You'll see here when an applicant accepts or declines your job offer.</p>
++                                    </div>
++                                :
++                                    <ul>
++                                        {
++                                            notifications.map((item) => {
++                                                const accepted = item.type === "offer accepted";
++                                                return (
++                                                    <li key={item.notificationID} className="border-b border-gray-100 last:border-b-0">
++                                                        <button
++                                                            type="button"
++                                                            onClick={() => openNotification(item)}
++                                                            className={`cursor-pointer flex w-full items-start gap-3 px-5 py-4 text-left transition-colors duration-150 hover:bg-gray-50 ${item.isRead ? "" : "bg-green-50/60"}`}
++                                                        >
++                                                            {
++                                                                accepted ?
++                                                                    <IoMdCheckmarkCircle size={28} className="mt-0.5 shrink-0 text-green-600" />
++                                                                :
++                                                                    <IoMdCloseCircle size={28} className="mt-0.5 shrink-0 text-red-600" />
++                                                            }
++
++                                                            <div className="min-w-0 flex-1">
++                                                                <p className="text-sm wrap-break-word text-gray-800">
++                                                                    <span className="font-bold">{`${item.firstName} ${item.lastName}`}</span>
++                                                                    {accepted ? " accepted " : " declined "}
++                                                                    your job offer for
++                                                                    <span className="font-bold">{` ${item.jobTitle}`}</span>
++                                                                </p>
++                                                                <p className={`mt-1 text-xs ${accepted ? "text-green-700" : "text-red-600"} font-semibold`}>
++                                                                    {formatDistanceToNow(new Date(item.createdAt), { addSuffix: true })}
++                                                                </p>
++                                                            </div>
++
++                                                            {!item.isRead && <span className="mt-2 h-2.5 w-2.5 shrink-0 rounded-full bg-[#10B981]" aria-label="Unread" />}
++                                                        </button>
++                                                    </li>
++                                                );
++                                            })
++                                        }
++                                    </ul>
++                            }
++                        </div>
++                    </div>
++                </>
++            }
++        </div>
++    );
++}
+diff --git a/frontend/src/pages/applicant/JobApplications.jsx b/frontend/src/pages/applicant/JobApplications.jsx
+index c010027..b47285f 100644
+--- a/frontend/src/pages/applicant/JobApplications.jsx
++++ b/frontend/src/pages/applicant/JobApplications.jsx
+@@ -4,6 +4,8 @@ import ApplicantSideBar from "../../components/navBars/ApplicantSideBar";
+ import PrimaryButton from "../../components/buttons/PrimaryButton";
+ import DeleteItemBox from "../../components/popUps/DeleteItemBox"
+ import ConfirmationBox from "../../components/popUps/ConfirmationBox"
++import ConfirmationDialog from "../../components/popUps/ConfirmationDialog"
++import OfferStatusBadge from "../../components/others/OfferStatusBadge";
+ import { userStore } from "../../zustand/userState";
+ import { jobInfoStore, sideBarStore } from "../../zustand/stateHandlers";
+ import { useState, useEffect } from "react";
+@@ -18,6 +20,7 @@ import { GrLocation } from "react-icons/gr";
+ import { FiBriefcase } from "react-icons/fi";
+ import { FiCalendar } from "react-icons/fi";
+ import { PiTarget } from "react-icons/pi";
++import { IoMdCheckmark, IoMdClose } from "react-icons/io";
+ import ReactPaginateModule from "react-paginate";
+ import useIsDesktop from "../../hooks/useIsDesktop";
+ import JobInfoSide from "../../components/popUps/JobInfoSide";
+@@ -48,6 +51,10 @@ export default function JobApplications() {
+     const [updated, setUpdated] = useState(false);
+     const [openConfirm, setOpenConfirm] = useState(false);
+ 
++    // Job offer accept / decline
++    const [offerAction, setOfferAction] = useState(null); // { type: "accept" | "decline", applicationID, jobTitle, companyName }
++    const [offerResultMessage, setOfferResultMessage] = useState("");
++
+     const [currentPage, setCurrentPage] = useState(1);
+     const [totalPages, setTotalPages] = useState(0);
+     const [totalApplications, setTotalApplications] = useState(0);
+@@ -112,6 +119,33 @@ export default function JobApplications() {
+         }
+     }
+ 
++    async function respondToOffer() {
++        if (!offerAction) return;
++
++        try {
++            setIsLoading(true);
++
++            const res = await api.patch(`/applicant/applications/${offerAction.applicationID}/respondOffer`, {
++                response: offerAction.type
++            });
++
++            setOfferResultMessage(res?.data?.message || "Your response has been sent to the employer.");
++            setUpdated(!updated);
++
++        } catch (error) {
++            console.log(error);
++            setOfferResultMessage(error?.response?.data?.message || "Something went wrong. Please try again.");
++            setUpdated(!updated);
++        } finally {
++            setOfferAction(null);
++            setIsLoading(false);
++        }
++    }
++
++    function formatRespondedDate(date) {
++        return date ? new Date(date).toLocaleDateString('en-US', dateFormat) : "";
++    }
++
+     function displayJobInfo(
+         jobID,
+         coverPhotoURL,
+@@ -186,6 +220,38 @@ export default function JobApplications() {
+                     />
+                 }
+ 
++                {
++                    offerAction?.type === "accept" &&
++                    <ConfirmationDialog
++                        heading="Accept this job offer?"
++                        bodyText={`${offerAction.companyName} will be notified that you accepted their offer for ${offerAction.jobTitle}. You can't change your answer after this.`}
++                        buttonText="Accept"
++                        toggleFunction={() => setOfferAction(null)}
++                        confirmFunction={respondToOffer}
++                        isLoading={isLoading}
++                    />
++                }
++
++                {
++                    offerAction?.type === "decline" &&
++                    <DeleteItemBox
++                        heading="Decline this job offer?"
++                        bodyText={`${offerAction.companyName} will be notified that you declined their offer for ${offerAction.jobTitle}. You can't change your answer after this.`}
++                        buttonText="Decline"
++                        toggleFunction={() => setOfferAction(null)}
++                        deleteFunction={respondToOffer}
++                        isLoading={isLoading}
++                    />
++                }
++
++                {
++                    offerResultMessage &&
++                    <ConfirmationBox
++                        text={offerResultMessage}
++                        onClick={() => setOfferResultMessage("")}
++                    />
++                }
++
+                 <div className="sticky top-16 md:top-18 lg:top-24 lg:mt-2 z-20 lg:w-max lg:m-auto lg:rounded-full lg:shadow-lg">
+                     <div className="flex gap-4  items-center px-6 py-4 bg-[#ECEFF3] overflow-x-auto scrollbar-none border-b border-gray-200 md:px-15 lg:px-5 lg:w-full lg:rounded-full lg:gap-2 xl:gap-4">
+                         <PrimaryButton 
+@@ -273,7 +339,7 @@ export default function JobApplications() {
+                             status === "hired" &&
+                             <>
+                                 <h1 className="text-[22px] font-bold mb-3">Job Offers</h1>
+-                                <p className="font-medium text-gray-700 text-sm md:text-[1rem]">View job offers you've received from employers and stay updated on your latest opportunities.</p>
++                                <p className="font-medium text-gray-700 text-sm md:text-[1rem]">Review the job offers you've received from employers, then accept or decline each one.</p>
+                             </>
+                         }
+                         {
+@@ -293,12 +359,19 @@ export default function JobApplications() {
+                                 <p className="text-sm xl:text-[16px] font-medium text-center">There are no current job applications in this section</p>                                
+                             </section>
+                         :
+-                            <section className="w-full flex flex-col gap-3 mt-10">
+-                                <p className="text-sm text-gray-500 font-medium md:text-[16px]">{`${totalApplications} job ${totalApplications > 1 ? "applications" : "application"}`}</p>
++                            <section className={`w-full gap-3 mt-10 ${status === "hired" ? "grid md:grid-cols-2 lg:flex lg:flex-col" : "flex flex-col"}`}>
++                                <p className="text-sm text-gray-500 font-medium md:text-[16px] md:col-span-2">{`${totalApplications} job ${totalApplications > 1 ? "applications" : "application"}`}</p>
+ 
+                                 {
+                                     jobs?.map((item) => (
+-                                        <div key={item.applicationID} className="p-6 w-full rounded-2xl shadow-md bg-white md:hidden">
++                                        <div key={item.applicationID} className={`p-6 w-full rounded-2xl shadow-md bg-white ${status === "hired" ? "flex flex-col lg:hidden" : "md:hidden"}`}>
++                                            {
++                                                status === "hired" &&
++                                                <div className="flex justify-end mb-4">
++                                                    <OfferStatusBadge status={item.applicationStatus} pendingLabel="Awaiting your response" />
++                                                </div>
++                                            }
++
+                                             <div className="min-w-0 mb-7">
+                                                 <h2 className="font-bold mb-1 text-[16px] wrap-break-word">{item.jobTitle}</h2>
+                                                 <p className="text-gray-600 text-sm wrap-break-word">{item.companyName}</p>
+@@ -309,7 +382,11 @@ export default function JobApplications() {
+                                                 <>
+                                                         <p className="text-gray-500 mb-2 text-sm flex items-center gap-2"><GrLocation size={18} />{item.location}</p>
+                                                         <p className="text-gray-500 mb-2 text-sm flex items-center gap-2"><FiBriefcase size={18} />{item.workType}</p>
+-                                                        
++                                                        {
++                                                            item.offerRespondedAt &&
++                                                            <p className="text-gray-500 mb-2 text-sm flex items-center gap-2"><FiCalendar size={18} />{`Responded on ${formatRespondedDate(item.offerRespondedAt)}`}</p>
++                                                        }
++                                                        <div className="mb-8" />
+                                                     </>
+                                                 :
+                                                     <>
+@@ -320,8 +397,29 @@ export default function JobApplications() {
+                                                     </>
+                                             }                                            
+ 
++                                            <div className={status === "hired" ? "mt-auto" : ""}>
++                                            {
++                                                (status === "hired" && item.applicationStatus === "hired") &&
++                                                <div className="grid grid-cols-2 gap-3 mb-3">
++                                                    <PrimaryButton
++                                                        onClick={() => setOfferAction({ type: "decline", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
++                                                        className="text-sm bg-white border border-red-500 text-red-600! flex items-center justify-center gap-1"
++                                                    >
++                                                        <IoMdClose size={18} />
++                                                        Decline
++                                                    </PrimaryButton>
++                                                    <PrimaryButton
++                                                        onClick={() => setOfferAction({ type: "accept", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
++                                                        className="text-sm flex items-center justify-center gap-1"
++                                                    >
++                                                        <IoMdCheckmark size={18} />
++                                                        Accept
++                                                    </PrimaryButton>
++                                                </div>
++                                            }
++
+                                             <div className={`flex ${activeStatus.includes(status) ? "justify-start" : "justify-end"} items-center gap-3`}>
+-                                                <PrimaryButton to={`/applicant/viewJob/${item.jobID}/${item.resumeID}/skillGapReport`} className="text-sm">See AI Report</PrimaryButton>
++                                                <PrimaryButton to={`/applicant/viewJob/${item.jobID}/${item.resumeID}/skillGapReport`} className={`text-sm ${status === "hired" ? "w-full bg-white border border-[#10B981] text-[#10B981]!" : ""}`}>See AI Report</PrimaryButton>
+                                                 {
+                                                     activeStatus.includes(status) &&
+                                                     <PrimaryButton onClick={() => {
+@@ -333,16 +431,18 @@ export default function JobApplications() {
+                                                 }
+                                                 
+                                             </div>
++                                            </div>
+                                         </div>
+                                     ))
+                                 }
+ 
+-                                <div className="overflow-x-auto hidden md:block rounded-2xl shadow-lg border border-gray-200">
++                                <div className={`overflow-x-auto hidden rounded-2xl shadow-lg border border-gray-200 ${status === "hired" ? "lg:block" : "md:block"}`}>
+                                     <table className="min-w-max w-full border-collapse bg-white">
+                                         <thead>
+                                             <tr className="bg-gray-300/60">
+                                                 <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Job</th>
+                                                 <th className="px-6 py-4 text-center font-bold text-black w-35 max-w-48">Company</th>
++                                                {status === "hired" && <th className="whitespace-nowrap px-6 py-4 text-center font-bold text-black">Job Offer</th>}
+                                                 <th className="whitespace-nowrap px-6 py-4 text-center font-bold text-black">Submitted on</th>                                                
+                                                 {
+                                                     status === "hired" ? 
+@@ -372,6 +472,35 @@ export default function JobApplications() {
+                                                     <tr key={item.applicationID} className="border-t-2 border-gray-200 text-sm">
+                                                         <td className="px-6 py-5 text-center w-48 max-w-48 wrap-break-word font-semibold">{item.jobTitle}</td>
+                                                         <td className="px-6 py-5 text-center w-40 max-w-35 wrap-break-word">{item.companyName}</td>
++                                                        {
++                                                            status === "hired" &&
++                                                            <td className="whitespace-nowrap px-6 py-5 text-center">
++                                                                {
++                                                                    item.applicationStatus === "hired" ?
++                                                                        <div className="flex items-center justify-center gap-2">
++                                                                            <PrimaryButton
++                                                                                onClick={() => setOfferAction({ type: "accept", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
++                                                                                className="rounded-md text-sm flex items-center gap-1"
++                                                                            >
++                                                                                <IoMdCheckmark size={18} />
++                                                                                Accept
++                                                                            </PrimaryButton>
++                                                                            <PrimaryButton
++                                                                                onClick={() => setOfferAction({ type: "decline", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
++                                                                                className="rounded-md text-sm bg-red-600 flex items-center gap-1"
++                                                                            >
++                                                                                <IoMdClose size={18} />
++                                                                                Decline
++                                                                            </PrimaryButton>
++                                                                        </div>
++                                                                    :
++                                                                        <div className="flex flex-col items-center gap-1">
++                                                                            <OfferStatusBadge status={item.applicationStatus} />
++                                                                            {item.offerRespondedAt && <span className="text-xs text-gray-500">{formatRespondedDate(item.offerRespondedAt)}</span>}
++                                                                        </div>
++                                                                }
++                                                            </td>
++                                                        }
+                                                         <td className="whitespace-nowrap px-6 py-5 text-center">{new Date(item.applicationDate).toLocaleDateString('en-US', dateFormat)}</td>
+                                                         {
+                                                             status === "hired" ?
+diff --git a/frontend/src/pages/employer/ViewApplicants.jsx b/frontend/src/pages/employer/ViewApplicants.jsx
+index dbbec14..d2b0a9d 100644
+--- a/frontend/src/pages/employer/ViewApplicants.jsx
++++ b/frontend/src/pages/employer/ViewApplicants.jsx
+@@ -4,10 +4,12 @@ import EmployerSideBar from "../../components/navBars/EmployerSideBar";
+ import PrimaryButton from "../../components/buttons/PrimaryButton";
+ import ConfirmationDialog from "../../components/popUps/ConfirmationDialog";
+ import WarningBox from "../../components/popUps/DeleteItemBox";
++import OfferResponseNotifications from "../../components/popUps/OfferResponseNotifications";
++import OfferStatusBadge from "../../components/others/OfferStatusBadge";
+ 
+ import { sideBarStore } from "../../zustand/stateHandlers";
+ import { useState, useEffect } from "react";
+-import { useNavigate, useParams } from "react-router-dom";
++import { useLocation, useNavigate, useParams } from "react-router-dom";
+ 
+ import { FaUserPlus } from "react-icons/fa6";;
+ import { FaListCheck } from "react-icons/fa6";
+@@ -30,6 +32,7 @@ export default function ViewApplicants() {
+     const isDesktop = useIsDesktop();
+ 
+     const navigate = useNavigate();
++    const location = useLocation();
+     const { jobID } = useParams();
+     const { setEmployerActiveLink, sideBarStatus } = sideBarStore();
+     useLockBodyScroll(sideBarStatus);
+@@ -142,9 +145,24 @@ export default function ViewApplicants() {
+     }, [])
+ 
+ 
++    // Re-fetch when the job changes or when a notification opens this page
++    // (it passes { tab: "hired" } so the employer lands on "Offers Sent").
+     useEffect(() => {
+-        fetchApplicants(1, "submitted"); 
+-    }, []);
++        fetchApplicants(1, location.state?.tab || "submitted"); 
++    }, [jobID, location.key]);
++
++    // Keep "Offers Sent" up to date while offers are still waiting for an answer.
++    useEffect(() => {
++        if (status !== "hired" || jobID === "selectFirst") return;
++        const hasPendingOffer = applicantList?.some((item) => item.status === "hired");
++        if (!hasPendingOffer) return;
++
++        const intervalId = setInterval(() => {
++            fetchApplicants(currentPage, "hired", { silent: true });
++        }, 30000);
++
++        return () => clearInterval(intervalId);
++    }, [applicantList, currentPage, status, jobID]);
+ 
+     // Poll for updates while any applicant is still awaiting skill-gap analysis.
+     // Stops automatically once every visible applicant has a result.
+@@ -291,6 +309,10 @@ export default function ViewApplicants() {
+                     <div className="lg:hidden pointer-events-none absolute right-0 top-0 h-full w-7 bg-linear-to-l from-white to-transparent md:w-20" />                  
+                 </div>  
+ 
++                <div className="relative z-10 flex justify-end px-6 pt-5 md:px-15 md:pt-6 lg:px-10 xl:px-30">
++                    <OfferResponseNotifications />
++                </div>
++
+ 
+                 {
+                     jobID === "selectFirst" ?
+@@ -301,7 +323,7 @@ export default function ViewApplicants() {
+                             <PrimaryButton to="/employer/jobs">Select a job</PrimaryButton>
+                         </div>
+                     :
+-                        <div className="w-full p-6 md:py-10 md:px-15 lg:px-10 xl:px-30">
++                        <div className="w-full p-6 md:pt-6 md:pb-10 md:px-15 lg:px-10 xl:px-30">
+                             {
+                                 status === "submitted" &&
+                                 <>
+@@ -327,7 +349,7 @@ export default function ViewApplicants() {
+                                 status === "hired" &&
+                                 <>
+                                     <h1 className="font-bold text-2xl mb-2 text-center">Offers Sent</h1>
+-                                    <p className="text-gray-600 text-center font-semibold mb-10 text-sm md:text-[1rem]">View applicants who have received this job offer from your company.</p>                                
++                                    <p className="text-gray-600 text-center font-semibold mb-10 text-sm md:text-[1rem]">View applicants who received this job offer and whether they accepted or declined it.</p>                                
+                                 </>
+                             }
+                             {
+@@ -381,12 +403,16 @@ export default function ViewApplicants() {
+                                         }
+                                     </div>
+                                     
+-                                    <div className="w-full flex flex-col gap-3">
++                                    <div className={`w-full gap-3 ${status === "hired" ? "grid md:grid-cols-2 lg:flex lg:flex-col" : "flex flex-col"}`}>
+                                         {
+                                             applicantList?.map((item) => (
+-                                                <div key={item.applicationID} className="w-full rounded-2xl shadow-sm bg-white p-4 md:hidden">
++                                                <div key={item.applicationID} className={`w-full rounded-2xl shadow-sm bg-white p-4 ${status === "hired" ? "flex flex-col lg:hidden" : "md:hidden"}`}>
+                                                     <div className="mb-10">
+-                                                        {status === "not selected" ?
++                                                        {status === "hired" ?
++                                                            <div className="flex justify-end">
++                                                                <OfferStatusBadge status={item.status} />
++                                                            </div>
++                                                        : status === "not selected" ?
+                                                             <div className="w-fit ml-auto bg-red-50 p-1 rounded-md max-h-fit border border-red-400">
+                                                                 <h2 className="font-bold text-[16px] text-right text-red-600">{item.status === "not selected" ? "Rejected" : "Withdrew"}</h2>
+                                                             </div>
+@@ -408,10 +434,14 @@ export default function ViewApplicants() {
+                                                     </div>
+ 
+                                                     <h1 className="font-bold text-lg mb-2">{`${item.firstName} ${item.lastName}`}</h1>                                                            
+-                                                    <p className="text-gray-500 mb-10 text-sm flex items-center gap-2"><FiCalendar size={18} />{`Submitted on ${new Date(item.applicationDate).toLocaleDateString('en-US', dateFormat)}`}</p>
++                                                    <p className={`text-gray-500 ${(status === "hired" && item.offerRespondedAt) ? "mb-2" : "mb-10"} text-sm flex items-center gap-2`}><FiCalendar size={18} />{`Submitted on ${new Date(item.applicationDate).toLocaleDateString('en-US', dateFormat)}`}</p>
++                                                    {
++                                                        (status === "hired" && item.offerRespondedAt) &&
++                                                        <p className="text-gray-500 mb-10 text-sm flex items-center gap-2"><FiCalendar size={18} />{`Responded on ${new Date(item.offerRespondedAt).toLocaleDateString('en-US', dateFormat)}`}</p>
++                                                    }
+                                                     
+             
+-                                                    <div className="flex justify-between text-sm flex-wrap">
++                                                    <div className={`flex justify-between text-sm flex-wrap ${status === "hired" ? "mt-auto" : ""}`}>
+                                                         {/* {
+                                                             (item.concatJobSkills === null && item.overallScore === null) ?
+                                                                 <PrimaryButton disabled={true} className="opacity-60 text-[14px]! flex justify-center items-center gap-2">
+@@ -500,16 +530,18 @@ export default function ViewApplicants() {
+                                             ))
+                                         }
+ 
+-                                        <div className="overflow-x-auto hidden md:block rounded-2xl shadow-lg border border-gray-200">
++                                        <div className={`overflow-x-auto hidden rounded-2xl shadow-lg border border-gray-200 ${status === "hired" ? "lg:block lg:col-span-2" : "md:block"}`}>
+                                             <table className="min-w-max w-full border-collapse bg-white">
+                                                 <thead>
+                                                     <tr className="bg-gray-300/60">
+                                                         <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Name</th>
++                                                        {status === "hired" && <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Offer Response</th>}
+                                                         <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Submitted on</th>
+                                                         <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Match Score</th>
+                                                         <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Skill Gap Analysis</th>
+                                                         {(status !== "hired" && status !== "not selected") && <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Actions</th>}
+                                                         {status === "not selected" && <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Status</th>}
++
+                                                     </tr>
+                                                 </thead>
+                                                 
+@@ -518,6 +550,14 @@ export default function ViewApplicants() {
+                                                         applicantList?.map((item) => (
+                                                             <tr key={item.applicationID} className="border-t-2 border-gray-200 text-sm">
+                                                                 <td className="px-6 py-5 text-center w-48 max-w-48 wrap-break-word font-semibold">{`${item.firstName} ${item.lastName}`}</td>
++                                                                {status === "hired" &&
++                                                                    <td className="px-6 py-5 text-center w-48 max-w-48">
++                                                                        <div className="flex flex-col items-center gap-1">
++                                                                            <OfferStatusBadge status={item.status} />
++                                                                            {item.offerRespondedAt && <span className="text-xs text-gray-500">{new Date(item.offerRespondedAt).toLocaleDateString('en-US', dateFormat)}</span>}
++                                                                        </div>
++                                                                    </td>
++                                                                }
+                                                                 <td className="px-6 py-5 text-center w-48 max-w-48 wrap-break-word font-semibold">{new Date(item.applicationDate).toLocaleDateString('en-US', dateFormat)}</td>
+                                                                 {
+                                                                     item.overallScore !== null ?
+@@ -620,6 +660,7 @@ export default function ViewApplicants() {
+                                                                 }
+                                                                 
+                                                                 {status === "not selected" && <td className="px-6 py-5 text-center w-48 max-w-48 wrap-break-word font-semibold">{item.status === "not selected" ? "Rejected" : "Withdrew"}</td>}
++
+                                                                 
+                                                                 
+                                                             </tr>
+-- 
+2.43.0
+
