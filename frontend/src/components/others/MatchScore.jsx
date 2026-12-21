@@ -5,9 +5,9 @@ export default function MatchScore({ score, type, className }) {
     let color;
 
     if (score >= 80) {
-        color = "#10B981"; // green
+        color = "#10B981"; // emarald
     } else if (score >= 60) {
-        color = "#14B8A6"; // yellow
+        color = "#14B8A6"; // Teal
     } else {
         color = "#E33030"; // red
     }

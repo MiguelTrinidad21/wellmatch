@@ -4,7 +4,6 @@ import ApplicantSideBar from "../../components/navBars/ApplicantSideBar";
 import PrimaryButton from "../../components/buttons/PrimaryButton";
 import DeleteItemBox from "../../components/popUps/DeleteItemBox"
 import ConfirmationBox from "../../components/popUps/ConfirmationBox"
-import { userStore } from "../../zustand/userState";
 import { jobInfoStore, sideBarStore } from "../../zustand/stateHandlers";
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
@@ -18,6 +17,7 @@ import { GrLocation } from "react-icons/gr";
 import { FiBriefcase } from "react-icons/fi";
 import { FiCalendar } from "react-icons/fi";
 import { PiTarget } from "react-icons/pi";
+import { IoMdClose, IoMdCheckmark } from "react-icons/io";
 import ReactPaginateModule from "react-paginate";
 import useIsDesktop from "../../hooks/useIsDesktop";
 import JobInfoSide from "../../components/popUps/JobInfoSide";
@@ -44,6 +44,7 @@ export default function JobApplications() {
 
 
     const [showWarning, setShowWarning] = useState(false);
+    const [declineOffer, setDeclineOffer] = useState(false);
     const [appToWithdraw, setAppToWithdraw] = useState(null);
     const [updated, setUpdated] = useState(false);
     const [openConfirm, setOpenConfirm] = useState(false);
@@ -55,7 +56,7 @@ export default function JobApplications() {
     const [isLoading, setIsLoading] = useState(false);
 
     const dateFormat = { year: 'numeric', month: 'long', day: 'numeric' };
-    const activeStatus = ["submitted", "shortlisted", "interview"]
+    const activeStatus = ["submitted", "shortlisted", "interview", "hired"]
 
     const applicationsPerPage = 10;
 
@@ -178,11 +179,27 @@ export default function JobApplications() {
                         isLoading={isLoading}
                     />
                 }
+
                 {
                     openConfirm &&
                     <ConfirmationBox 
                         text="Application withdrawn successfully."
                         onClick={() => setOpenConfirm(false)}
+                    />
+                }
+
+                {
+                    declineOffer &&
+                    <DeleteItemBox
+                        heading="Decline this Job Offer?"
+                        buttonText="Yes, Decline Offer"
+                        bodyText={`Once you decline, the employer will be notified of your decision, and you may no longer be able to accept this offer.
+                            
+                        Would you like to proceed?`}
+                        toggleFunction={() => setDeclineOffer(false)}
+                        // deleteFunction={}
+                        isLoading={isLoading}
+                        buttonClass="text-sm! md:text-[16px]!"
                     />
                 }
 
@@ -320,10 +337,29 @@ export default function JobApplications() {
                                                     </>
                                             }                                            
 
-                                            <div className={`flex ${activeStatus.includes(status) ? "justify-start" : "justify-end"} items-center gap-3`}>
+                                            <div className={`${(activeStatus.includes(status) && status !== "hired") ? "justify-start flex" : "block mt-5"} items-center gap-3 `}>
                                                 <PrimaryButton to={`/applicant/viewJob/${item.jobID}/${item.resumeID}/skillGapReport`} className="text-sm">See AI Report</PrimaryButton>
+                                                
                                                 {
-                                                    activeStatus.includes(status) &&
+                                                    status === "hired" &&
+                                                    <div className="flex flex-col justify-center">
+                                                        <PrimaryButton className="text-sm bg-white text-green-600! pt-4">
+                                                            <span className="flex gap-1 justify-center">
+                                                                <IoMdCheckmark size={20} />
+                                                                Accept&nbsp;Offer
+                                                            </span>
+                                                        </PrimaryButton>
+                                                        <PrimaryButton onClick={() => setDeclineOffer(true)} className="text-sm bg-white text-red-600!">
+                                                            <span className="flex gap-1 justify-center">
+                                                                <IoMdClose size={20} />
+                                                                Decline&nbsp;Offer
+                                                            </span>
+                                                        </PrimaryButton>
+                                                    </div>
+                                                }
+
+                                                {
+                                                    (activeStatus.includes(status) && status !== "hired") &&
                                                     <PrimaryButton onClick={() => {
                                                         setShowWarning(true);
                                                         setAppToWithdraw(item.applicationID)
@@ -350,6 +386,7 @@ export default function JobApplications() {
                                                            
                                                             <th className="whitespace-nowrap px-6 py-4 text-center font-bold text-black">Work Type</th>
                                                             <th className="whitespace-nowrap px-6 py-4 text-center font-bold text-black">Skill Gap Analysis</th>
+                                                            <th className="whitespace-nowrap px-6 py-4 text-center font-bold text-black">Accept Offer</th>
                                                         </>
                                                     :                                               
                                                         <>
@@ -379,6 +416,22 @@ export default function JobApplications() {
                                     
                                                                     <td className="whitespace-nowrap px-6 py-5 text-center">{item.workType}</td>
                                                                     <td className="whitespace-nowrap px-6 py-5 text-center"><PrimaryButton to={`/applicant/viewJob/${item.jobID}/${item.resumeID}/skillGapReport`} className="rounded-md w-fit m-auto text-sm text-black! bg-green-300">See Report</PrimaryButton></td>
+                                                                    <td className="whitespace-nowrap px-6 py-5 text-center">
+                                                                        <div className="flex gap-2">
+                                                                            <PrimaryButton className="rounded-md w-fit m-auto text-sm">
+                                                                                <span className="flex items-center gap-1">
+                                                                                    <IoMdCheckmark size={20} />
+                                                                                    Accept
+                                                                                </span>
+                                                                            </PrimaryButton>
+                                                                            <PrimaryButton onClick={() => setDeclineOffer(true)} className="rounded-md w-fit m-auto text-sm bg-red-600">
+                                                                                <span className="flex items-center gap-1">
+                                                                                    <IoMdClose size={20} />
+                                                                                    Decline
+                                                                                </span>
+                                                                            </PrimaryButton>
+                                                                        </div>
+                                                                    </td>
                                                                 </>
                                                             :
                                                                 <>
