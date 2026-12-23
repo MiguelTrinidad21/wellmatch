@@ -66,7 +66,9 @@ import {
 import { 
     submitApplication, 
     fetchApplications,
-    withdrawApplication
+    withdrawApplication,
+    respondToJobOffer,
+    getPendingOffers
 } from "../controllers/applicant/jobApplicationControllers.js";
 
 import { forgotPassword, verifyPasswordCode, resetPassword } from "../controllers/publicControllers/applicantForgotPassword.js";
@@ -90,6 +92,7 @@ router.get("/getCredentials", verifyToken, isApplicant, getCredentials)
 router.get("/getEducation", verifyToken, isApplicant, getEducation)
 router.get("/applications", verifyToken, isApplicant, fetchApplications)
 router.get("/getSavedJobs", verifyToken, isApplicant, getAllSavedJobs)
+router.get("/applications/pendingOffers", verifyToken, isApplicant, getPendingOffers)
 
 
 router.post("/:jobID/:resumeID/skillgap", verifyToken, isApplicant, aiLimiter, skillGapController);
@@ -115,6 +118,7 @@ router.patch("/resume/makeDefault", verifyToken, isApplicant, makeResumeDefault)
 router.patch("/changeEmail", verifyToken, isApplicant, changeEmail)
 router.patch("/changeEmail/verify", verifyToken, isApplicant, verifyEmailUpdateCode)
 router.patch("/changePassword", verifyToken, isApplicant, changePassword)
+router.patch("/applications/:applicationID/respondOffer", verifyToken, isApplicant, generalLimiter, respondToJobOffer)
 
 
 router.delete("/delete/workExp", verifyToken, isApplicant, deleteWorkExp)

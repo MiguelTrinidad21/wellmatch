@@ -4,10 +4,12 @@ import EmployerSideBar from "../../components/navBars/EmployerSideBar";
 import PrimaryButton from "../../components/buttons/PrimaryButton";
 import ConfirmationDialog from "../../components/popUps/ConfirmationDialog";
 import WarningBox from "../../components/popUps/DeleteItemBox";
+import OfferResponseNotifications from "../../components/popUps/OfferResponseNotifications";
+import OfferStatusBadge from "../../components/others/OfferStatusBadge";
 
 import { sideBarStore } from "../../zustand/stateHandlers";
 import { useState, useEffect } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 
 import { FaUserPlus } from "react-icons/fa6";;
 import { FaListCheck } from "react-icons/fa6";
@@ -30,6 +32,7 @@ export default function ViewApplicants() {
     const isDesktop = useIsDesktop();
 
     const navigate = useNavigate();
+    const location = useLocation();
     const { jobID } = useParams();
     const { setEmployerActiveLink, sideBarStatus } = sideBarStore();
     useLockBodyScroll(sideBarStatus);
@@ -142,9 +145,24 @@ export default function ViewApplicants() {
     }, [])
 
 
+    // Re-fetch when the job changes or when a notification opens this page
+    // (it passes { tab: "hired" } so the employer lands on "Offers Sent").
     useEffect(() => {
-        fetchApplicants(1, "submitted"); 
-    }, []);
+        fetchApplicants(1, location.state?.tab || "submitted"); 
+    }, [jobID, location.key]);
+
+    // Keep "Offers Sent" up to date while offers are still waiting for an answer.
+    useEffect(() => {
+        if (status !== "hired" || jobID === "selectFirst") return;
+        const hasPendingOffer = applicantList?.some((item) => item.status === "hired");
+        if (!hasPendingOffer) return;
+
+        const intervalId = setInterval(() => {
+            fetchApplicants(currentPage, "hired", { silent: true });
+        }, 30000);
+
+        return () => clearInterval(intervalId);
+    }, [applicantList, currentPage, status, jobID]);
 
     // Poll for updates while any applicant is still awaiting skill-gap analysis.
     // Stops automatically once every visible applicant has a result.
@@ -291,6 +309,10 @@ export default function ViewApplicants() {
                     <div className="lg:hidden pointer-events-none absolute right-0 top-0 h-full w-7 bg-linear-to-l from-white to-transparent md:w-20" />                  
                 </div>  
 
+                <div className="relative z-10 flex justify-end px-6 pt-5 md:px-15 md:pt-6 lg:px-10 xl:px-30">
+                    <OfferResponseNotifications />
+                </div>
+
 
                 {
                     jobID === "selectFirst" ?
@@ -301,7 +323,7 @@ export default function ViewApplicants() {
                             <PrimaryButton to="/employer/jobs">Select a job</PrimaryButton>
                         </div>
                     :
-                        <div className="w-full p-6 md:py-10 md:px-15 lg:px-10 xl:px-30">
+                        <div className="w-full p-6 md:pt-6 md:pb-10 md:px-15 lg:px-10 xl:px-30">
                             {
                                 status === "submitted" &&
                                 <>
@@ -327,7 +349,7 @@ export default function ViewApplicants() {
                                 status === "hired" &&
                                 <>
                                     <h1 className="font-bold text-2xl mb-2 text-center">Offers Sent</h1>
-                                    <p className="text-gray-600 text-center font-semibold mb-10 text-sm md:text-[1rem]">View applicants who have received this job offer from your company.</p>                                
+                                    <p className="text-gray-600 text-center font-semibold mb-10 text-sm md:text-[1rem]">View applicants who received this job offer and whether they accepted or declined it.</p>                                
                                 </>
                             }
                             {
@@ -381,12 +403,16 @@ export default function ViewApplicants() {
                                         }
                                     </div>
                                     
-                                    <div className="w-full flex flex-col gap-3">
+                                    <div className={`w-full gap-3 ${status === "hired" ? "grid md:grid-cols-2 lg:flex lg:flex-col" : "flex flex-col"}`}>
                                         {
                                             applicantList?.map((item) => (
-                                                <div key={item.applicationID} className="w-full rounded-2xl shadow-sm bg-white p-4 md:hidden">
+                                                <div key={item.applicationID} className={`w-full rounded-2xl shadow-sm bg-white p-4 ${status === "hired" ? "flex flex-col lg:hidden" : "md:hidden"}`}>
                                                     <div className="mb-10">
-                                                        {status === "not selected" ?
+                                                        {status === "hired" ?
+                                                            <div className="flex justify-end">
+                                                                <OfferStatusBadge status={item.status} />
+                                                            </div>
+                                                        : status === "not selected" ?
                                                             <div className="w-fit ml-auto bg-red-50 p-1 rounded-md max-h-fit border border-red-400">
                                                                 <h2 className="font-bold text-[16px] text-right text-red-600">{item.status === "not selected" ? "Rejected" : "Withdrew"}</h2>
                                                             </div>
@@ -408,10 +434,14 @@ export default function ViewApplicants() {
                                                     </div>
 
                                                     <h1 className="font-bold text-lg mb-2">{`${item.firstName} ${item.lastName}`}</h1>                                                            
-                                                    <p className="text-gray-500 mb-10 text-sm flex items-center gap-2"><FiCalendar size={18} />{`Submitted on ${new Date(item.applicationDate).toLocaleDateString('en-US', dateFormat)}`}</p>
+                                                    <p className={`text-gray-500 ${(status === "hired" && item.offerRespondedAt) ? "mb-2" : "mb-10"} text-sm flex items-center gap-2`}><FiCalendar size={18} />{`Submitted on ${new Date(item.applicationDate).toLocaleDateString('en-US', dateFormat)}`}</p>
+                                                    {
+                                                        (status === "hired" && item.offerRespondedAt) &&
+                                                        <p className="text-gray-500 mb-10 text-sm flex items-center gap-2"><FiCalendar size={18} />{`Responded on ${new Date(item.offerRespondedAt).toLocaleDateString('en-US', dateFormat)}`}</p>
+                                                    }
                                                     
             
-                                                    <div className="flex justify-between text-sm flex-wrap">
+                                                    <div className={`flex justify-between text-sm flex-wrap ${status === "hired" ? "mt-auto" : ""}`}>
                                                         {/* {
                                                             (item.concatJobSkills === null && item.overallScore === null) ?
                                                                 <PrimaryButton disabled={true} className="opacity-60 text-[14px]! flex justify-center items-center gap-2">
@@ -500,16 +530,18 @@ export default function ViewApplicants() {
                                             ))
                                         }
 
-                                        <div className="overflow-x-auto hidden md:block rounded-2xl shadow-lg border border-gray-200">
+                                        <div className={`overflow-x-auto hidden rounded-2xl shadow-lg border border-gray-200 ${status === "hired" ? "lg:block lg:col-span-2" : "md:block"}`}>
                                             <table className="min-w-max w-full border-collapse bg-white">
                                                 <thead>
                                                     <tr className="bg-gray-300/60">
                                                         <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Name</th>
+                                                        {status === "hired" && <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Offer Response</th>}
                                                         <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Submitted on</th>
                                                         <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Match Score</th>
                                                         <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Skill Gap Analysis</th>
                                                         {(status !== "hired" && status !== "not selected") && <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Actions</th>}
                                                         {status === "not selected" && <th className="px-6 py-4 text-center font-bold text-black w-48 max-w-48">Status</th>}
+
                                                     </tr>
                                                 </thead>
                                                 
@@ -518,6 +550,14 @@ export default function ViewApplicants() {
                                                         applicantList?.map((item) => (
                                                             <tr key={item.applicationID} className="border-t-2 border-gray-200 text-sm">
                                                                 <td className="px-6 py-5 text-center w-48 max-w-48 wrap-break-word font-semibold">{`${item.firstName} ${item.lastName}`}</td>
+                                                                {status === "hired" &&
+                                                                    <td className="px-6 py-5 text-center w-48 max-w-48">
+                                                                        <div className="flex flex-col items-center gap-1">
+                                                                            <OfferStatusBadge status={item.status} />
+                                                                            {item.offerRespondedAt && <span className="text-xs text-gray-500">{new Date(item.offerRespondedAt).toLocaleDateString('en-US', dateFormat)}</span>}
+                                                                        </div>
+                                                                    </td>
+                                                                }
                                                                 <td className="px-6 py-5 text-center w-48 max-w-48 wrap-break-word font-semibold">{new Date(item.applicationDate).toLocaleDateString('en-US', dateFormat)}</td>
                                                                 {
                                                                     item.overallScore !== null ?
@@ -620,6 +660,7 @@ export default function ViewApplicants() {
                                                                 }
                                                                 
                                                                 {status === "not selected" && <td className="px-6 py-5 text-center w-48 max-w-48 wrap-break-word font-semibold">{item.status === "not selected" ? "Rejected" : "Withdrew"}</td>}
+
                                                                 
                                                                 
                                                             </tr>

@@ -103,12 +103,13 @@ export async function fetchApplicants(req, res) {
             INNER JOIN resumes r
                 ON a.resumeID = r.resumeID            
             WHERE a.jobID = ?
-                AND a.status = ?
+                AND a.status IN (?)
             ORDER BY
                 s.overallScore DESC,
                 (a.yearsExp >= ?) DESC
             `,
-            [jobID, status, yearsRequired]
+            // "Offers Sent" (hired) also lists offers the applicant already answered
+            [jobID, status === "hired" ? ["hired", "offer accepted", "offer declined"] : [status], yearsRequired]
         );
     }
 
