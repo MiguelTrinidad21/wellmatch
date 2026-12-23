@@ -281,11 +281,13 @@ export async function withdrawApplication(req, res) {
 
 
 // Applicant accepts or declines a job offer (application status = 'hired').
-// Every active member of the hiring company gets an in-system notification.
+// When accepting, the applicant can also decline any of their other pending
+// offers in the same step (body.declineOtherOffers = [applicationID, ...]).
+// Every active member of each affected company gets an in-system notification.
 export async function respondToJobOffer(req, res) {
     const { id } = req.user;
-    const { applicationID } = req.params;
-    const { response } = req.body;
+    const applicationID = Number(req.params.applicationID);
+    const { response, declineOtherOffers = [] } = req.body;
 
     const RESPONSES = {
         accept: "offer accepted",
@@ -297,21 +299,43 @@ export async function respondToJobOffer(req, res) {
         return res.status(400).json({ message: "Response must be either 'accept' or 'decline'." });
     }
 
+    if (!Number.isInteger(applicationID) || applicationID <= 0) {
+        return res.status(400).json({ message: "Invalid job offer." });
+    }
+
+    if (!Array.isArray(declineOtherOffers) || declineOtherOffers.length > 50) {
+        return res.status(400).json({ message: "Invalid list of offers to decline." });
+    }
+
+    const otherOfferIDs = [...new Set(declineOtherOffers.map(Number))];
+    if (otherOfferIDs.some((offerID) => !Number.isInteger(offerID) || offerID <= 0 || offerID === applicationID)) {
+        return res.status(400).json({ message: "Invalid list of offers to decline." });
+    }
+
+    if (response === "decline" && otherOfferIDs.length > 0) {
+        return res.status(400).json({ message: "Other offers can only be declined together with accepting an offer." });
+    }
+
     let connection;
     try {
         connection = await database.getConnection();
         await connection.beginTransaction();
 
-        // Lock the row so a double click can't answer the offer twice.
-        const [[application]] = await connection.query(`
+        // Lock every row involved (in a fixed order) so double clicks or two tabs
+        // can't answer the same offer twice.
+        const allIDs = [applicationID, ...otherOfferIDs];
+        const [rows] = await connection.query(`
             SELECT a.applicationID, a.status, j.companyID
             FROM applications a
             INNER JOIN jobs j
                 ON a.jobID = j.jobID
-            WHERE a.applicationID = ?
+            WHERE a.applicationID IN (?)
                 AND a.applicantID = ?
+            ORDER BY a.applicationID
             FOR UPDATE
-        `, [applicationID, id]);
+        `, [allIDs, id]);
+
+        const application = rows.find((row) => row.applicationID === applicationID);
 
         if (!application) {
             await connection.rollback();
@@ -327,27 +351,50 @@ export async function respondToJobOffer(req, res) {
             });
         }
 
-        await connection.query(`
-            UPDATE applications
-            SET status = ?, offerRespondedAt = NOW()
-            WHERE applicationID = ?
-        `, [newStatus, applicationID]);
+        const otherOffers = rows.filter((row) => row.applicationID !== applicationID);
+        if (otherOffers.length !== otherOfferIDs.length || otherOffers.some((row) => row.status !== "hired")) {
+            await connection.rollback();
+            return res.status(409).json({
+                message: "Some of your other job offers have changed. Please refresh the page and try again."
+            });
+        }
 
-        await connection.query(`
-            INSERT INTO employerNotifications (compMemID, applicationID, type)
-            SELECT cm.compMemID, ?, ?
-            FROM companyMembers cm
-            WHERE cm.companyID = ?
-                AND cm.status = 'active'
-        `, [applicationID, newStatus, application.companyID]);
+        const changes = [
+            { applicationID, status: newStatus, companyID: application.companyID },
+            ...otherOffers.map((row) => ({ applicationID: row.applicationID, status: "offer declined", companyID: row.companyID }))
+        ];
+
+        for (const change of changes) {
+            await connection.query(`
+                UPDATE applications
+                SET status = ?, offerRespondedAt = NOW()
+                WHERE applicationID = ?
+            `, [change.status, change.applicationID]);
+
+            await connection.query(`
+                INSERT INTO employerNotifications (compMemID, applicationID, type)
+                SELECT cm.compMemID, ?, ?
+                FROM companyMembers cm
+                WHERE cm.companyID = ?
+                    AND cm.status = 'active'
+            `, [change.applicationID, change.status, change.companyID]);
+        }
 
         await connection.commit();
 
+        let message;
+        if (response === "decline") {
+            message = "You declined the job offer. The employer has been notified.";
+        } else if (otherOffers.length === 0) {
+            message = "You accepted the job offer. The employer has been notified.";
+        } else {
+            message = `You accepted the job offer and declined ${otherOffers.length} other ${otherOffers.length > 1 ? "offers" : "offer"}. The employers have been notified.`;
+        }
+
         return res.status(200).json({
-            message: response === "accept"
-                ? "You accepted the job offer. The employer has been notified."
-                : "You declined the job offer. The employer has been notified.",
-            status: newStatus
+            message,
+            status: newStatus,
+            declinedOffers: otherOffers.map((row) => row.applicationID)
         });
 
     } catch (error) {
@@ -356,5 +403,35 @@ export async function respondToJobOffer(req, res) {
         return res.status(500).json({ message: "Responding to the job offer failed." });
     } finally {
         if (connection) connection.release();
+    }
+}
+
+// All job offers still waiting for the applicant's answer (used by the
+// "Accept offer" dialog to list the other offers they may want to decline).
+export async function getPendingOffers(req, res) {
+    const { id } = req.user;
+
+    try {
+        const [offers] = await database.query(`
+            SELECT
+                a.applicationID,
+                j.jobTitle,
+                j.workType,
+                c.companyName
+            FROM applications a
+            INNER JOIN jobs j
+                ON a.jobID = j.jobID
+            INNER JOIN companies c
+                ON j.companyID = c.companyID
+            WHERE a.applicantID = ?
+                AND a.status = 'hired'
+            ORDER BY a.applicationDate DESC
+        `, [id]);
+
+        return res.status(200).json({ offers });
+
+    } catch (error) {
+        console.error(error);
+        return res.status(500).json({ message: "Fetching job offers failed." });
     }
 }

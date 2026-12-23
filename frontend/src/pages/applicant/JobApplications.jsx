@@ -4,7 +4,7 @@ import ApplicantSideBar from "../../components/navBars/ApplicantSideBar";
 import PrimaryButton from "../../components/buttons/PrimaryButton";
 import DeleteItemBox from "../../components/popUps/DeleteItemBox"
 import ConfirmationBox from "../../components/popUps/ConfirmationBox"
-import ConfirmationDialog from "../../components/popUps/ConfirmationDialog"
+import AcceptOfferDialog from "../../components/popUps/AcceptOfferDialog";
 import OfferStatusBadge from "../../components/others/OfferStatusBadge";
 import { userStore } from "../../zustand/userState";
 import { jobInfoStore, sideBarStore } from "../../zustand/stateHandlers";
@@ -54,6 +54,9 @@ export default function JobApplications() {
     // Job offer accept / decline
     const [offerAction, setOfferAction] = useState(null); // { type: "accept" | "decline", applicationID, jobTitle, companyName }
     const [offerResultMessage, setOfferResultMessage] = useState("");
+    const [otherOffers, setOtherOffers] = useState([]);
+    const [isLoadingOffers, setIsLoadingOffers] = useState(false);
+    const [selectedToDecline, setSelectedToDecline] = useState([]);
 
     const [currentPage, setCurrentPage] = useState(1);
     const [totalPages, setTotalPages] = useState(0);
@@ -119,6 +122,26 @@ export default function JobApplications() {
         }
     }
 
+    // Open the accept dialog and load the applicant's other pending offers,
+    // all ticked by default so they can be declined in the same step.
+    async function startAccept(item) {
+        setOfferAction({ type: "accept", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName });
+        setOtherOffers([]);
+        setSelectedToDecline([]);
+        setIsLoadingOffers(true);
+
+        try {
+            const res = await api.get("/applicant/applications/pendingOffers");
+            const others = (res?.data?.offers || []).filter((offer) => offer.applicationID !== item.applicationID);
+            setOtherOffers(others);
+            setSelectedToDecline(others.map((offer) => offer.applicationID));
+        } catch (error) {
+            console.log(error);
+        } finally {
+            setIsLoadingOffers(false);
+        }
+    }
+
     async function respondToOffer() {
         if (!offerAction) return;
 
@@ -126,7 +149,8 @@ export default function JobApplications() {
             setIsLoading(true);
 
             const res = await api.patch(`/applicant/applications/${offerAction.applicationID}/respondOffer`, {
-                response: offerAction.type
+                response: offerAction.type,
+                ...(offerAction.type === "accept" && { declineOtherOffers: selectedToDecline })
             });
 
             setOfferResultMessage(res?.data?.message || "Your response has been sent to the employer.");
@@ -222,12 +246,14 @@ export default function JobApplications() {
 
                 {
                     offerAction?.type === "accept" &&
-                    <ConfirmationDialog
-                        heading="Accept this job offer?"
-                        bodyText={`${offerAction.companyName} will be notified that you accepted their offer for ${offerAction.jobTitle}. You can't change your answer after this.`}
-                        buttonText="Accept"
-                        toggleFunction={() => setOfferAction(null)}
-                        confirmFunction={respondToOffer}
+                    <AcceptOfferDialog
+                        offer={offerAction}
+                        otherOffers={otherOffers}
+                        isLoadingOffers={isLoadingOffers}
+                        selectedToDecline={selectedToDecline}
+                        setSelectedToDecline={setSelectedToDecline}
+                        onCancel={() => setOfferAction(null)}
+                        onConfirm={respondToOffer}
                         isLoading={isLoading}
                     />
                 }
@@ -409,7 +435,7 @@ export default function JobApplications() {
                                                         Decline
                                                     </PrimaryButton>
                                                     <PrimaryButton
-                                                        onClick={() => setOfferAction({ type: "accept", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
+                                                        onClick={() => startAccept(item)}
                                                         className="text-sm flex items-center justify-center gap-1"
                                                     >
                                                         <IoMdCheckmark size={18} />
@@ -479,7 +505,7 @@ export default function JobApplications() {
                                                                     item.applicationStatus === "hired" ?
                                                                         <div className="flex items-center justify-center gap-2">
                                                                             <PrimaryButton
-                                                                                onClick={() => setOfferAction({ type: "accept", applicationID: item.applicationID, jobTitle: item.jobTitle, companyName: item.companyName })}
+                                                                                onClick={() => startAccept(item)}
                                                                                 className="rounded-md text-sm flex items-center gap-1"
                                                                             >
                                                                                 <IoMdCheckmark size={18} />

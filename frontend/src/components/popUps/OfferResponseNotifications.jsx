@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { formatDistanceToNow } from "date-fns";
 import { IoNotificationsOutline, IoClose } from "react-icons/io5";
@@ -9,6 +9,7 @@ import useLockBodyScroll from "../../hooks/useLockBodyScroll";
 import useIsDesktop from "../../hooks/useIsDesktop";
 
 const POLL_INTERVAL_MS = 30000;
+const SLIDE_DURATION_MS = 300; // keep in sync with duration-300 below
 
 // Employer-side notifications for applicants who accepted or declined a job offer.
 // Phones: bottom sheet. Tablets and desktops: dropdown under the button.
@@ -16,7 +17,11 @@ export default function OfferResponseNotifications() {
     const navigate = useNavigate();
     const isTabletUp = useIsDesktop(768); // Tailwind "md"
 
+    // isOpen = panel is in the page; isVisible = panel has slid into place.
+    // Keeping them separate lets the panel slide out before it is removed.
     const [isOpen, setIsOpen] = useState(false);
+    const [isVisible, setIsVisible] = useState(false);
+    const closeTimer = useRef(null);
     const [notifications, setNotifications] = useState([]);
     const [unreadCount, setUnreadCount] = useState(0);
     const [isLoading, setIsLoading] = useState(true);
@@ -58,23 +63,40 @@ export default function OfferResponseNotifications() {
         };
     }, [fetchNotifications]);
 
+    const openPanel = useCallback(() => {
+        clearTimeout(closeTimer.current);
+        fetchNotifications();
+        setIsOpen(true);
+        // Wait two frames so the panel is drawn in its hidden position first,
+        // then slide it in.
+        requestAnimationFrame(() => requestAnimationFrame(() => setIsVisible(true)));
+    }, [fetchNotifications]);
+
+    const closePanel = useCallback(() => {
+        setIsVisible(false);
+        clearTimeout(closeTimer.current);
+        closeTimer.current = setTimeout(() => setIsOpen(false), SLIDE_DURATION_MS);
+    }, []);
+
+    useEffect(() => () => clearTimeout(closeTimer.current), []);
+
     // Close with Escape
     useEffect(() => {
         if (!isOpen) return;
         function handleKey(event) {
-            if (event.key === "Escape") setIsOpen(false);
+            if (event.key === "Escape") closePanel();
         }
         window.addEventListener("keydown", handleKey);
         return () => window.removeEventListener("keydown", handleKey);
-    }, [isOpen]);
+    }, [isOpen, closePanel]);
 
     function togglePanel() {
-        if (!isOpen) fetchNotifications();
-        setIsOpen(!isOpen);
+        if (isOpen && isVisible) closePanel();
+        else openPanel();
     }
 
     async function openNotification(notification) {
-        setIsOpen(false);
+        closePanel();
 
         if (!notification.isRead) {
             setNotifications((prev) =>
@@ -110,7 +132,7 @@ export default function OfferResponseNotifications() {
                 type="button"
                 onClick={togglePanel}
                 aria-haspopup="dialog"
-                aria-expanded={isOpen}
+                aria-expanded={isVisible}
                 aria-label={`Offer responses${unreadCount > 0 ? `, ${unreadCount} unread` : ""}`}
                 className={`relative cursor-pointer flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-semibold shadow-sm transition-colors duration-200 active:scale-[0.98] md:text-[1rem]
                     ${unreadCount > 0 ? "bg-[#10B981] border-transparent text-white" : "bg-white border-gray-300 text-gray-700 hover:bg-gray-50"}`}
@@ -130,15 +152,19 @@ export default function OfferResponseNotifications() {
                 <>
                     {/* Backdrop: dimmed on phones, invisible click-catcher on larger screens */}
                     <div
-                        className="fixed inset-0 z-30 bg-gray-800/50 md:bg-transparent"
-                        onClick={() => setIsOpen(false)}
+                        className={`fixed inset-0 z-30 bg-gray-800/50 md:bg-transparent transition-opacity duration-300 ease-out motion-reduce:transition-none ${isVisible ? "opacity-100" : "opacity-0"}`}
+                        onClick={closePanel}
                     />
 
                     <div
                         role="dialog"
                         aria-label="Offer responses"
-                        className="fixed inset-x-0 bottom-0 z-40 flex max-h-[80vh] flex-col rounded-t-2xl bg-white shadow-2xl
-                            md:absolute md:inset-x-auto md:bottom-auto md:right-0 md:top-full md:mt-2 md:w-104 md:max-h-[70vh] md:rounded-2xl md:border md:border-gray-200"
+                        className={`fixed inset-x-0 bottom-0 z-40 flex max-h-[80vh] flex-col rounded-t-2xl bg-white shadow-2xl
+                            md:absolute md:inset-x-auto md:bottom-auto md:right-0 md:top-full md:mt-2 md:w-104 md:max-h-[70vh] md:rounded-2xl md:border md:border-gray-200 md:origin-top-right
+                            transition-[translate,scale,opacity] duration-300 ease-out motion-reduce:transition-none
+                            ${isVisible
+                                ? "translate-y-0 opacity-100 md:scale-100"
+                                : "translate-y-full md:-translate-y-3 md:scale-95 md:opacity-0 pointer-events-none"}`}
                     >
                         <div className="mx-auto mt-3 h-1.5 w-12 rounded-full bg-gray-300 md:hidden" />
 
@@ -160,7 +186,7 @@ export default function OfferResponseNotifications() {
                                 }
                                 <button
                                     type="button"
-                                    onClick={() => setIsOpen(false)}
+                                    onClick={closePanel}
                                     aria-label="Close"
                                     className="cursor-pointer rounded-full p-1 text-gray-500 hover:bg-gray-100"
                                 >
