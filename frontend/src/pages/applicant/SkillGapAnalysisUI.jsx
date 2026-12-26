@@ -47,6 +47,7 @@ export default function SkillGapAnalysisUI() {
     const [evidenceStatus, setEvidenceStatus] = useState("");
     const [resumeSkill, setResumeSkill] = useState("");
     const [resumeEvidence, setResumeEvidence] = useState("");
+    const [matchSource, setMatchSource] = useState("");
     const [jobSkill, setJobSkill] = useState("");
     const [jobEvidence, setJobEvidence] = useState("");
     const [ activeMatchEvidenceIndex, setActiveMatchEvidenceIndex] = useState(null);
@@ -238,7 +239,7 @@ export default function SkillGapAnalysisUI() {
                                             </div>
                                             <div>
                                                 <h1 className="font-bold text-lg mb-1">Skill gap analysis is not available</h1>
-                                                <p className="text-sm">There were no skills extracted from your resume. For better job matching, please use an ATS-friendly resume format.</p>
+                                                <p className="text-sm">There were no skills extracted from your resume. For better job matching, please use an ATS-friendly resume format or add your certifications and licenses to your profile.</p>
                                             </div>
                                         </div>
 
@@ -459,6 +460,7 @@ export default function SkillGapAnalysisUI() {
                         status={evidenceStatus}
                         resumeSkill={resumeSkill}
                         resumeEvidence={resumeEvidence}
+                        matchSource={matchSource}
                         jobSkill={jobSkill}
                         jobEvidence={jobEvidence}
                         toggleFunc={() => setShowEvidence(false)} 
@@ -613,6 +615,7 @@ export default function SkillGapAnalysisUI() {
                                                                             setEvidenceStatus("matched");
                                                                             setResumeSkill(skill.matchedResumeSkill);
                                                                             setResumeEvidence(skill.resumeEvidence);
+                                                                            setMatchSource(skill.matchSource);
                                                                             setJobSkill(skill.matchedJobSkill);
                                                                             setJobEvidence(skill.jobEvidence);
                                                                             setShowEvidence(true);
@@ -647,6 +650,7 @@ export default function SkillGapAnalysisUI() {
                                                                             setEvidenceStatus("matched");
                                                                             setResumeSkill(skill.matchedResumeSkill);
                                                                             setResumeEvidence(skill.resumeEvidence);
+                                                                            setMatchSource(skill.matchSource);
                                                                             setJobSkill(skill.matchedJobSkill);
                                                                             setJobEvidence(skill.jobEvidence);
                                                                             setShowEvidence(true);

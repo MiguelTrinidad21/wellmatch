@@ -7,9 +7,11 @@ export default function JobSkillEvidence({
     jobSkill,
     jobEvidence,
     toggleFunc,
-    status
+    status,
+    matchSource
 }) {
     const isMatched = status === "matched";
+    const isCredential = matchSource === "credential";
 
     return (
         <>
@@ -36,12 +38,12 @@ export default function JobSkillEvidence({
                                 <div className="grow border-t border-gray-300"></div>
                             </div>
                             
-                            <h1 className="font-bold text-sm text-[#073789] mb-2">RESUME SKILL</h1>
+                            <h1 className="font-bold text-sm text-[#073789] mb-2">{isCredential ? "CERTIFICATION/LICENSE" : "RESUME SKILL"}</h1>
                             <div className="bg-[#E0F0FE] flex gap-2 items-center p-1 px-2 rounded-lg w-fit mb-4">
                                 <div className="bg-blue-500 h-2 w-2 rounded-full"></div>
                                 <p className="font-semibold text-[#073789]  text-sm">{resumeSkill}</p>
                             </div>
-                            <h1 className="font-bold text-[#073789] text-sm mb-2">EVIDENCE FROM RESUME</h1>
+                            <h1 className="font-bold text-[#073789] text-sm mb-2">{isCredential ? "FROM WELLMATCH PROFILE" : "EVIDENCE FROM RESUME"}</h1>
                             <div className="border-l-3 border-l-blue-500 pl-4 pr-2 py-2 max-h-50 overflow-y-scroll scrollbar-none bg-white rounded-xl shadow-sm">
                                 <p className="text-sm">{resumeEvidence}</p>
                             </div>                    
