@@ -1,6 +1,5 @@
 import database from "../../configs/database.js";
-import { skillGapService } from "../../services/skillGapService.js";
-import { generateExplanation, generateUpskillingRecos } from "../../services/skillGapAIService.js";
+import { createReport, hasNoApplicantSkills } from "../../services/skillGapReportService.js";
 
 function formatReport(report) {
     return {
@@ -84,190 +83,57 @@ export async function getSkillGapReport(req, res) {
             [applicantID]
         );
 
-        const [existingReport] = await database.query(
-            `
-            SELECT 
-                s.*, 
-                a.firstName, 
-                a.lastName,
-                a.email, 
-                a.address, 
-                a.profilePhotoURL
-            FROM skillGapAnalysis s
-            JOIN resumes r
-                ON s.resumeID = r.resumeID
-            JOIN applicants a
-                ON r.applicantID = a.applicantID
-            WHERE s.resumeID = ?
-            AND s.jobID = ?
-            LIMIT 1
-            `,
-            [resumeID, jobID]
-        );
-
-        if (existingReport.length > 0) {
-            const [[resumeSkills]] = await database.query(`
-                SELECT concatResumeSkills FROM resumes WHERE resumeID = ?`,
-                [existingReport[0].resumeID]
+        async function getSavedReport() {
+            const [[report]] = await database.query(
+                `
+                SELECT 
+                    s.*, 
+                    a.firstName, 
+                    a.lastName,
+                    a.email, 
+                    a.address, 
+                    a.profilePhotoURL
+                FROM skillGapAnalysis s
+                JOIN resumes r
+                    ON s.resumeID = r.resumeID
+                JOIN applicants a
+                    ON r.applicantID = a.applicantID
+                WHERE s.resumeID = ?
+                AND s.jobID = ?
+                LIMIT 1
+                `,
+                [resumeID, jobID]
             );
-            
-            if (resumeSkills.concatResumeSkills === "") {
-                return res.status(200).json({
-                    message: "Existing skill gap report detected (no resume skills)",
-                    issue: "noResumeSkills",
-                    skillGapReport: formatReport(existingReport[0])
-                });
 
+            return report;
+        }
+
+        let report = await getSavedReport();
+        let message = "Existing skill gap report detected";
+
+        if (!report) {
+            if (applicant.status === "deleted") {
+                return res.status(404).json({ message: "Skill gap report is not available for this deleted applicant." });
             }
 
-            return res.status(200).json({
-                message: "Existing skill gap report detected",
-                skillGapReport: formatReport(existingReport[0])
-            });
+            await createReport(resumeID, jobID);
+            report = await getSavedReport();
+            message = "New skill gap report ready";
         }
 
-        if (existingReport.length === 0 && applicant.status === "deleted") {
-            return res.status(404).json({ message: "Skill gap report is not available for this deleted applicant." });
-        }
-
-        const [[resumeSkills]] = await database.query(`
-            SELECT concatResumeSkills FROM resumes WHERE resumeID = ?`,
-            [resumeID]
-        );
-
-        if (resumeSkills.concatResumeSkills === "") {
-            await database.query(`
-                INSERT IGNORE INTO skillGapAnalysis (resumeID, jobID)
-                VALUES (?, ?)`,
-                [resumeID, jobID]
-            );
-
-            const [finalReport] = await database.query(`
-                SELECT 
-                    s.*, 
-                    a.firstName, 
-                    a.lastName,
-                    a.email, 
-                    a.address, 
-                    a.profilePhotoURL
-                FROM skillGapAnalysis s
-                JOIN resumes r
-                    ON s.resumeID = r.resumeID
-                JOIN applicants a
-                    ON r.applicantID = a.applicantID
-                WHERE s.resumeID = ?
-                AND s.jobID = ?
-                LIMIT 1
-                `,
-                [resumeID, jobID]
-            );
-    
+        if (await hasNoApplicantSkills(report)) {
             return res.status(200).json({
-                message: "New skill gap report ready (no resume skills)",
+                message: `${message} (no resume skills)`,
                 issue: "noResumeSkills",
-                skillGapReport: formatReport(finalReport[0])
+                skillGapReport: formatReport(report)
             });
-            
         }
 
-        const skillGapResult = await skillGapService(resumeID, jobID);
+        return res.status(200).json({
+            message,
+            skillGapReport: formatReport(report)
+        });
 
-        if (Object.keys(skillGapResult.scoreBreakdown).length > 0) {
-            const matchScoreExplanation = await generateExplanation(
-                jobID,
-                skillGapResult
-            );
-    
-            const upskillingRecommendations = await generateUpskillingRecos(
-                jobID,
-                skillGapResult.missingSkills
-            );
-    
-            await database.query(
-                `
-                INSERT IGNORE INTO skillGapAnalysis (
-                    resumeID,
-                    jobID,
-                    overallScore,
-                    scoresBreakdown,
-                    matchedSkills,
-                    missingSkills,
-                    scoreExplanation,
-                    upskillingReco
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                `,
-                [
-                    resumeID,
-                    jobID,
-                    skillGapResult.scoreBreakdown.overAllScore,
-                    JSON.stringify(skillGapResult.scoreBreakdown),
-                    JSON.stringify(skillGapResult.matchedSkills),
-                    JSON.stringify(skillGapResult.missingSkills),
-                    matchScoreExplanation,
-                    JSON.stringify(upskillingRecommendations)
-                ]
-            );        
-    
-            const [finalReport] = await database.query(`
-                SELECT 
-                    s.*, 
-                    a.firstName, 
-                    a.lastName,
-                    a.email, 
-                    a.address, 
-                    a.profilePhotoURL
-                FROM skillGapAnalysis s
-                JOIN resumes r
-                    ON s.resumeID = r.resumeID
-                JOIN applicants a
-                    ON r.applicantID = a.applicantID
-                WHERE s.resumeID = ?
-                AND s.jobID = ?
-                LIMIT 1
-                `,
-                [resumeID, jobID]
-            );
-    
-            return res.status(200).json({
-                message: "New skill gap report ready",
-                skillGapReport: formatReport(finalReport[0])
-            });
-
-        } else {
-            await database.query(`
-                INSERT IGNORE INTO skillGapAnalysis (resumeID, jobID)
-                VALUES (?, ?)`,
-                [resumeID, jobID]
-            );
-
-            const [[finalReport]] = await database.query(`
-                SELECT *
-                FROM skillGapAnalysis
-                WHERE jobID = ?
-                AND resumeID = ?
-                LIMIT 1
-                `,
-                [jobID, resumeID]
-            );
-
-            return res.status(200).json({
-                message: "New skill gap report ready (no requirements)",
-                skillGapReport: {
-                    analysisID: finalReport.analysisID,
-                    jobID: finalReport.jobID,
-                    matchedSkills: finalReport.matchedSkills,
-                    missingSkills: finalReport.missingSkills,
-                    overallScore: finalReport.overallScore,
-                    resumeID: finalReport.resumeID,
-                    scoreExplanation: finalReport.scoreExplanation,
-                    scoresBreakdown: finalReport.scoresBreakdown,
-                    upskillingReco: finalReport.upskillingReco                   
-                }
-            });            
-        }
-
-        
     } catch (error) {
         console.error(error);
         return res.status(500).json({ 

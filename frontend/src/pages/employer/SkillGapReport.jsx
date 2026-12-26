@@ -37,6 +37,7 @@ export default function SkillGapReport() {
     const [evidenceStatus, setEvidenceStatus] = useState("");
     const [resumeSkill, setResumeSkill] = useState("");
     const [resumeEvidence, setResumeEvidence] = useState("");
+    const [matchSource, setMatchSource] = useState("");
     const [jobSkill, setJobSkill] = useState("");
     const [jobEvidence, setJobEvidence] = useState("");
     const [ activeMatchEvidenceIndex, setActiveMatchEvidenceIndex] = useState(null);
@@ -541,6 +542,7 @@ export default function SkillGapReport() {
                         status={evidenceStatus}
                         resumeSkill={resumeSkill}
                         resumeEvidence={resumeEvidence}
+                        matchSource={matchSource}
                         jobSkill={jobSkill}
                         jobEvidence={jobEvidence}
                         toggleFunc={() => setShowEvidence(false)} 
@@ -743,6 +745,7 @@ export default function SkillGapReport() {
                                                                             setEvidenceStatus("matched");
                                                                             setResumeSkill(skill.matchedResumeSkill);
                                                                             setResumeEvidence(skill.resumeEvidence);
+                                                                            setMatchSource(skill.matchSource);
                                                                             setJobSkill(skill.matchedJobSkill);
                                                                             setJobEvidence(skill.jobEvidence);
                                                                             setShowEvidence(true);
@@ -777,6 +780,7 @@ export default function SkillGapReport() {
                                                                             setEvidenceStatus("matched");
                                                                             setResumeSkill(skill.matchedResumeSkill);
                                                                             setResumeEvidence(skill.resumeEvidence);
+                                                                            setMatchSource(skill.matchSource);
                                                                             setJobSkill(skill.matchedJobSkill);
                                                                             setJobEvidence(skill.jobEvidence);
                                                                             setShowEvidence(true);
